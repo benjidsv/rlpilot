@@ -39,6 +39,7 @@ SUITE = DATA / "suite-v2.csv"
 SCENARIO_DISTANCE = 500.0  # m along the track
 SCENARIO_SECONDS = 60.0    # 500 m at 30 km/h on average: a car that hasn't made it by then failed
 OUTCOMES = ("failed", "recovered", "survived", "clean")
+BACKWARDS_YAW = 2 * np.pi / 3  # rad: a crashed start facing at least this far from the road counts as backwards (120 deg)
 STARTS_COLUMNS = ("kind", "s", "lateral", "yaw", "speed", "kick_steer", "kick_pedal", "kick_steps")
 Policy = Callable[[np.ndarray], np.ndarray]  # observations [n, DIM] -> actions [n, 3], deterministic
 
@@ -134,7 +135,7 @@ class Suite:
                            "survived" if e["ever_off"][i] or e["scraped"][i] else "clean") \
                     if reached else "failed"
                 results[before[i]] = {"id": sc["id"], "split": sc["split"], "track": sc["track"], "tier": sc["tier"],
-                                      "s": sc["s"], "outcome": outcome, "end": end,
+                                      "s": sc["s"], "yaw": round(sc["yaw"], 4), "outcome": outcome, "end": end,
                                       "distance": round(float(e["distance"][i]), 1),
                                       "seconds": round(float(e["seconds"][i]), 2), "bot_seconds": sc["bot_time"],
                                       "pace": round(sc["bot_time"] / e["seconds"][i], 4) if reached else "",
@@ -214,6 +215,9 @@ def summarize(rows: list[dict], n_boot: int = 2000) -> dict[str, float]:
             m[f"{split}/{tier}/survival"] = float(np.mean([r["outcome"] in ("clean", "survived") for r in t]))
             m[f"{split}/{tier}/completion"] = float(np.mean([r["outcome"] != "failed" for r in t]))
             m[f"{split}/{tier}/clean"] = float(np.mean([r["outcome"] == "clean" for r in t]))
+            back = [r for r in t if tier == "crashed" and "yaw" in r and abs(float(r["yaw"])) >= BACKWARDS_YAW]
+            if back:  # crashed starts facing backwards: the cap runs' weak spot (CSVs from 2026-11-26 on have the yaw)
+                m[f"{split}/crashed/backwards_completion"] = float(np.mean([r["outcome"] != "failed" for r in back]))
         nom = [r for r in sp if r["tier"] == "nominal"]
         for c in LOST_CAUSES:  # nominal scenarios that entered this loss-of-control state (absent from old CSVs)
             if nom and c in nom[0]:
