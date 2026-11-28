@@ -48,12 +48,13 @@ class RacingEnv(VectorEnv):
                  lost_causes: tuple[str, ...] = LOST_CAUSES, progress_units: str = "metres", wall_cost: float = 0.0,
                  offroad_cost: float = 0.0, width_bonus: float = 0.0, line_bonus: float = 0.0,
                  weave_cost: float = 0.0, stuck_cost: float = 0.0, crashed_share: float = 0.0,
-                 idle_cost: float = 0.0, wrong_way_cost: float = 0.0):
+                 idle_cost: float = 0.0, wrong_way_cost: float = 0.0, heading_potential: float = 0.0,
+                 heading_pure: bool = True, heading_best: float = 0.0, gamma: float = 0.995):
         """tracks: one per worker. start_fn(env indices) -> their next Starts (default: random training starts).
         retry_fn(env indices, attempt) -> replacements for starts whose first observation wasn't finite (default: new
         random starts, then the grid). max_distance: one for all envs, or an array [n] the caller may update
         between episodes (the eval's corner scenarios each have their own). lost_cost, best_only_progress, terminal,
-        lost_causes, wall_cost, offroad_cost, width_bonus, line_bonus (on the bot's line), weave_cost, stuck_cost, idle_cost, wrong_way_cost: see reward.py. crashed_share: see
+        lost_causes, wall_cost, offroad_cost, width_bonus, line_bonus (on the bot's line), weave_cost, stuck_cost, idle_cost, wrong_way_cost, heading_potential, heading_pure, heading_best, gamma: see reward.py. crashed_share: see
         starts.train_kinds. progress_units: "metres", or "bot_seconds": each metre pays REF_SPEED / the bot's speed
         there, so a second at the bot's pace pays the same everywhere (and a metre at REF_SPEED as much as in metres)."""
         self.track_names = sorted(set(tracks))
@@ -88,7 +89,8 @@ class RacingEnv(VectorEnv):
         self._straight = np.concatenate([straight_map(t) for t in self.table.tracks])
         self.reward = Reward(n, self.dt, lost_cost, best_only_progress, terminal, lost_causes, weight, wall_cost,
                              offroad_cost, width_bonus, line_bonus, self._bot_offset, weave_cost, self._on_straight,
-                             stuck_cost, idle_cost, wrong_way_cost)
+                             stuck_cost, idle_cost, wrong_way_cost, heading_potential, heading_pure, heading_best,
+                             gamma)
         self.crashed_share = crashed_share
         self.starts = draw(np.zeros(n, np.int64), self.track, np.zeros(n), self.table, self._rng)  # current, per env
         self.start_retries = 0

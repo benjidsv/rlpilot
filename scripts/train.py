@@ -193,6 +193,15 @@ class Args:
     wrong_way_cost: float = 0.0
     """reward lost per second facing backwards (more than 90 deg from the road), flat: against backwards crashed starts
     sitting still under the std cap, without charging normal crashes as stuck_cost did. 0 = off (reward.py)"""
+    heading_potential: float = 0.0
+    """potential-based heading reward for backwards recovery: gamma Phi(s') - Phi(s), Phi = -k (1 - cos(angle)) / 2
+    (0 facing down the road, -k backwards). 0 = off (reward.py)"""
+    heading_pure: bool = True
+    """heading_potential: Phi = 0 at a failure (pure: can't change the best policy). False: Phi kept there, i.e. an
+    extra terminal cost of up to k for dying backwards"""
+    heading_best: float = 0.0
+    """heading reward: k x the gain in the best alignment (1 + cos(angle)) / 2 since the start or the last backwards
+    onset, at most k per onset (can't be farmed by spinning). 0 = off (reward.py)"""
     crashed_share: float = 0.0
     """share of training starts that are crashed (nearly stopped, facing any way), taken from nominal. 0 = the
     default 0.08 (starts.TRAIN_SHARES)"""
@@ -287,6 +296,10 @@ def make_env(
         crashed_share=args.crashed_share,  # rlpilot
         idle_cost=args.idle_cost,  # rlpilot
         wrong_way_cost=args.wrong_way_cost,  # rlpilot
+        heading_potential=args.heading_potential,  # rlpilot
+        heading_pure=args.heading_pure,  # rlpilot
+        heading_best=args.heading_best,  # rlpilot
+        gamma=args.gamma,  # rlpilot: the heading potential's discount
     )
     env = norm = NormalizeObservation(
         env, fixed=observation.FIXED

@@ -73,6 +73,20 @@ Reward per step, split into components so each can be logged:
   them to turn round (0.00 -> 0.23) but charged every crash (~7% slower). This charges only a car facing the wrong way,
   which normal driving never is, so turning round is what stops it. 0.5: a 6 s turnaround costs ~3 (2026-11-26).
 
+- heading:  for backwards recovery (2026-11-28; default 0: off). The cap runs' backwards crashed starts sit on the brake
+  (0 of 146 at 100M): the whole turnaround is worth a lot, but nothing pays its first steps. Two forms, either or both:
+  * potential (--heading-potential k): gamma Phi(s') - Phi(s), Phi = -k (1 - cos(angle)) / 2, 0 facing down the road,
+    -k facing backwards (shifted so normal driving pays ~0: Phi = k cos would charge (1 - gamma) k every step facing
+    forward). Pure (--heading-pure, default): Phi = 0 at a failed episode's last state, so an episode's total is
+    gamma^T Phi(end) - Phi(start) whatever happened in between: it can't be farmed or change the best policy; it only
+    helps while the critic hasn't learnt the states (backwards starts are ~3% of the data). Not pure: Phi is kept at
+    the failure, i.e. an extra terminal cost of up to k for dying backwards.
+  * best (--heading-best k): k x the gain in the best alignment (1 + cos(angle)) / 2 since the episode's start or the
+    last "backwards" onset (the eval's loss-of-control state). Until the first gain the best follows the alignment
+    down (it pays from the worst angle), after that it only goes up: at most k per onset, so a spin can't pay more
+    than k. k 5 = 50 m of progress for a full 180 deg turnaround, under what a deliberate spin costs (~3-5 s of
+    progress, 10+ at speed) and a third of what freezing costs (-10 terminal, ~-4.5 idle).
+
 Termination (fails the episode): no new best distance along the track for NO_PROGRESS_SECONDS (a spin, a reverse out
 of the grass or a three-point turn are all fine, as long as the car gets going again), damage over MAX_DAMAGE, or the
 engine ending the race. The time limit is a truncation, not a failure: the agent bootstraps through it.
@@ -101,7 +115,8 @@ IDLE_GRACE = 1.0        # s standing still before idle_cost charges (a launch, a
 STUCK_GRACE = 2.0       # s without a new best distance before stuck_cost charges (a standing start gets going in ~1 s)
 OFF_MARGIN = 1.0        # m: the car's half width: with all four wheels off its centre is ~1 m past the edge
 OFF_CAP = 10.0          # m: offroad_cost stops growing here (a car stranded 30 m out isn't 3x worse off)
-COMPONENTS = ("progress", "damage", "control", "terminal", "wall", "offroad", "width", "line", "weave", "stuck", "idle", "wrong_way")
+COMPONENTS = ("progress", "damage", "control", "terminal", "wall", "offroad", "width", "line", "weave", "stuck", "idle",
+              "wrong_way", "heading")
 LOST_CAUSES = ("contact", "backwards", "far_off")
 FAILURES = ("no_progress", "damage", "race_over", "sim_error")  # reason codes 0.. of terminated episodes
 
@@ -113,6 +128,11 @@ def lost_states(raw: np.ndarray, wall_hit: np.ndarray) -> np.ndarray:
     return np.stack([wall_hit, np.cos(raw[:, F["angle"]]) < 0, np.abs(raw[:, F["to_middle"]]) > hw + FAR_OFF])
 
 
+def alignment(raw: np.ndarray) -> np.ndarray:
+    """[n] how well each car faces down the road: (1 + cos(angle)) / 2, 1 = straight down it, 0 = backwards."""
+    return (1.0 + np.cos(raw[:, F["angle"]].astype(np.float64))) / 2
+
+
 class Reward:
     def __init__(self, n: int, step_seconds: float, lost_cost: float = LOST_COST, best_only: bool = False,
                  terminal: float = TERMINAL, lost_causes: tuple[str, ...] = LOST_CAUSES,
@@ -120,7 +140,8 @@ class Reward:
                  offroad_cost: float = 0.0, width_bonus: float = 0.0, line_bonus: float = 0.0,
                  line_target: Callable[[np.ndarray], np.ndarray] | None = None, weave_cost: float = 0.0,
                  straight: Callable[[np.ndarray], np.ndarray] | None = None, stuck_cost: float = 0.0,
-                 idle_cost: float = 0.0, wrong_way_cost: float = 0.0):
+                 idle_cost: float = 0.0, wrong_way_cost: float = 0.0, heading_potential: float = 0.0,
+                 heading_pure: bool = True, heading_best: float = 0.0, gamma: float = 0.995):
         """metre_weight(raw) -> [n]: what each metre of progress is worth, relative to the others (None: 1).
         wall_cost: reward lost per step of wall damage at WALL_SPEED, x (speed / WALL_SPEED)^2. offroad_cost: reward
         lost per metre driven and per metre beyond the edge, with all four wheels off. width_bonus: reward per metre of
@@ -131,7 +152,8 @@ class Reward:
         straight, x (yaw rate / WEAVE_YAW)^2; straight(raw) -> [n]: 1 where each car is on a long straight, else 0
         (needed when weave_cost > 0). stuck_cost: reward lost per second without progress, after STUCK_GRACE s.
         idle_cost: reward lost per second standing still, after IDLE_GRACE s. wrong_way_cost: reward lost per second
-        facing backwards (cos(angle) < 0)."""
+        facing backwards (cos(angle) < 0). heading_potential, heading_pure, heading_best: the heading component (see
+        the module docstring); gamma: the trainer's discount (the potential's)."""
         if line_bonus > 0 and line_target is None:
             raise ValueError("line_bonus needs line_target")
         if weave_cost > 0 and straight is None:
@@ -139,6 +161,11 @@ class Reward:
         self.weave_cost, self.straight = weave_cost, straight
         self.stuck_cost, self.idle_cost, self.wrong_way_cost = stuck_cost, idle_cost, wrong_way_cost
         self.idle_for = np.zeros(n, np.float64)  # s the car has been standing still
+        self.heading_potential, self.heading_pure, self.heading_best = heading_potential, heading_pure, heading_best
+        self.gamma = gamma
+        self.phi = np.zeros(n, np.float64)        # heading potential of the last state
+        self.best_align = np.ones(n, np.float64)  # heading best: best alignment since the start / the last onset
+        self.align_paid = np.zeros(n, bool)       # heading best: paid since then (the best stops following it down)
         self.dt = step_seconds
         self.line_bonus, self.line_target = line_bonus, line_target
         self.wall_cost, self.offroad_cost, self.width_bonus = wall_cost, offroad_cost, width_bonus
@@ -168,6 +195,9 @@ class Reward:
         self.prev_coll[idx] = raw[idx, F["coll_count"]]
         self.lost[:, idx] = lost_states(raw[idx], np.zeros(len(idx), bool))  # the launch's states aren't onsets
         self.onset[:, idx] = False
+        align = alignment(raw[idx])
+        self.phi[idx] = -self.heading_potential * (1.0 - align)
+        self.best_align[idx], self.align_paid[idx] = align, False
 
     def step(self, raw: np.ndarray, active: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """raw [n, OBS_DIM] after the step -> reward [n], terminated [n], reason [n] (index in FAILURES, -1 = none).
@@ -240,4 +270,21 @@ class Reward:
             self.components[10] = -self.idle_cost * self.dt * ((self.idle_for > IDLE_GRACE) & on)
         if self.wrong_way_cost > 0:
             self.components[11] = -self.wrong_way_cost * self.dt * ((np.cos(raw[:, F["angle"]]) < 0) & on)
+        if self.heading_potential > 0 or self.heading_best > 0:
+            align = alignment(raw)
+            heading = np.zeros(len(raw))
+            if self.heading_potential > 0:
+                phi = -self.heading_potential * (1.0 - align)
+                nxt = np.where(terminated & self.heading_pure, 0.0, phi)  # pure: Phi = 0 at a failure
+                heading += np.where(on, self.gamma * nxt - self.phi, 0.0)
+                self.phi = np.where(on, phi, self.phi)
+            if self.heading_best > 0:
+                onset = self.onset[LOST_CAUSES.index("backwards")]
+                best = np.where(onset, align, self.best_align)
+                best = np.where(~self.align_paid & ~onset, np.minimum(best, align), best)  # follow it down
+                gain = np.maximum(align - best, 0.0) * on
+                heading += self.heading_best * gain
+                self.align_paid = np.where(onset, False, self.align_paid | (gain > 0))
+                self.best_align = np.where(on, np.maximum(best, align), self.best_align)
+            self.components[12] = heading
         return self.components.sum(axis=0), terminated, reason

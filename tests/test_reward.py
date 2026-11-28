@@ -91,3 +91,54 @@ def test_a_scrape_isnt_losing_control():
     assert list(onsets[:, LOST_CAUSES.index("contact")]) == [False, False, True]
     assert np.allclose(comps[:, C], [0, 0, -2.0])
     assert np.allclose(comps[:, D], -DAMAGE * np.array([4, 0, 6]))  # a scrape still costs its damage
+
+
+H = COMPONENTS.index("heading")
+
+
+def test_heading_potential_telescopes():
+    """Pure potential: a backwards start that turns round earns k (gamma-discounted) and the same start frozen until it
+    fails earns about the same in total: the shaping only depends on where it starts and ends (Phi = 0 at a failure)."""
+    k, g = 5.0, 0.995
+    turn = Reward(1, 0.04, heading_potential=k, gamma=g)
+    turn.reset(np.array([0]), state(100, angle=np.pi))
+    angles = np.linspace(np.pi, 0, 50)
+    comps, _ = drive(turn, [state(100, angle=a) for a in angles])
+    disc = sum(g**t * c for t, c in enumerate(comps[:, H]))
+    assert np.isclose(disc, g ** len(angles) * 0.0 - (-k), atol=0.05 * k)  # ~ +k: Phi -k -> 0
+    frozen = Reward(1, 0.04, heading_potential=k, gamma=g)
+    frozen.reset(np.array([0]), state(100, angle=np.pi))
+    steps = int(10 / 0.04) + 1  # until the no-progress failure
+    comps, _ = drive(frozen, [state(100, angle=np.pi)] * steps)
+    disc = sum(g**t * c for t, c in enumerate(comps[:, H]))
+    assert np.isclose(disc, k, atol=1e-3)  # Phi = 0 at the failure: the same +k, only later
+    impure = Reward(1, 0.04, heading_potential=k, heading_pure=False, gamma=g)
+    impure.reset(np.array([0]), state(100, angle=np.pi))
+    comps, _ = drive(impure, [state(100, angle=np.pi)] * steps)
+    # not pure: freezing keeps only the drift (gamma - 1) Phi = +(1 - gamma) k per step while backwards, k (1 - g^T)
+    # in total (~0.71 k at 10 s), vs ~k for turning round: the extra pressure is g^T k, ~0.29 k
+    assert np.isclose(sum(g**t * c for t, c in enumerate(comps[:, H])), k * (1 - g**steps), atol=1e-3)
+
+
+def test_heading_potential_free_when_driving_straight():
+    r = Reward(1, 0.04, heading_potential=5.0)
+    r.reset(np.array([0]), state(100))
+    comps, _ = drive(r, [state(100 + i) for i in range(1, 20)])
+    assert np.allclose(comps[:, H], 0.0)
+
+
+def test_heading_best_pays_once_from_the_worst_angle():
+    """Launched at 150 deg, turns further to 180 (nothing), back to 0 (k in total), wobbles (nothing), spins to 120 deg
+    (past 90: a new backwards onset) and turns back (paid again, from 120 deg: 0.75 k)."""
+    k = 5.0
+    r = Reward(1, 0.04, heading_best=k)
+    r.reset(np.array([0]), state(100, angle=np.radians(150)))
+    deg = list(np.linspace(150, 180, 5)) + list(np.linspace(180, 0, 30)) + [10, 0, 10, 0]
+    comps, _ = drive(r, [state(100 + i * 0.1, angle=np.radians(d)) for i, d in enumerate(deg)])
+    assert np.allclose(comps[:5, H], 0.0)                 # turning away pays nothing
+    assert np.isclose(comps[:, H].sum(), k, atol=1e-4)    # 180 -> 0 = k, the wobble after it nothing
+    spin = list(np.linspace(0, 120, 10)) + list(np.linspace(120, 0, 10))
+    comps2, onsets = drive(r, [state(110 + i * 0.1, angle=np.radians(d)) for i, d in enumerate(spin)])
+    assert onsets[:, LOST_CAUSES.index("backwards")].sum() == 1
+    paid = comps2[:, H].sum()
+    assert np.isclose(paid, k * (1 - (1 + np.cos(np.radians(120))) / 2), atol=1e-4)  # from the worst angle, 120 deg

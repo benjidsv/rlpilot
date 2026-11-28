@@ -84,9 +84,26 @@ I will also change the gap metrics from a factor to a delta (before, 1=the bot, 
 
 The agent does learn to sometimes recover from facing backwards. But it forgets that baility later on. In most runs, the std ceiling at 0.5 seemingly makes that task much harder (makes sense - the chain of actions to reverse is pretty hard to find, and needs big amounts of action noise, while still being unlikely to happen randomly, + the fact that crashed scenarios in backwards are less than 3% of the data).
 So, the std cap seems to make it harder, but not impossible, it is sometimes learned but forgotten, which makes me think it's more of a reward/exploration problem (the policy doesn't explore enough towards that option), so a few solutions come to mind:
-- potential based reward shaping: pay for turning towards the road, cancel it so it doesn't affect the optimal policy. Hypothesis: this won't work because it's a local optimum problem
+- potential based reward shaping: pay for turning towards the road, cancel it so it doesn't affect the optimal policy. Hypothesis: this won't work because it's a local optimum problem. 
 - actual reward: pay for best alignement since the spin/accident. More literal, this will slightly bias the optimal policy but may work
 - std shaping: could also make the std cap disabled in those scenarios, but even the runs without a cap struggle to reach good crashed metrics. For reference, the means: 0.36 without cap vs 0.05 with
+
+**How they work** (reward.py "heading"; align = (1 + cos(angle)) / 2: 1 = facing down the road, 0 = backwards)
+
+| | reward per step | flag |
+|---|---|---|
+| A (pure) | γΦ(s') − Φ(s), Φ = −k (1 − align), Φ = 0 at a failure | `--heading-potential 5` |
+| A2 (not pure) | the same, Φ kept at the failure | `--heading-potential 5 --no-heading-pure` |
+| B | k × gain of the best align since the start or the last backwards onset | `--heading-best 5` |
+
+- Φ is 0 facing forward, so normal driving pays ~0 (Φ = k cos would tax every forward step by (1 − γ) k, ~0.6/s at k 5)
+- A can't be farmed: an episode's total is γ^T Φ(end) − Φ(start), whatever happens in between. So freezing and turning round both earn +k, only the timing differs: no pressure, only a critic hint
+- A2's extra pressure is small: freezing backwards keeps a drift of (1 − γ) k per step, so it earns k (1 − γ^T) ≈ 0.71 k over the 10 s, vs ~k for turning round. The gap is only ~0.29 k (~1.4 at k 5)
+- B: until the first gain, the best follows the align down (pays from the worst angle), after that it only goes up. At most k per backwards onset
+- k = 5 = 50 m of progress for a full 180°. Under what a deliberate spin costs (3-5 s of lost progress, 10+ at speed), so a spin + recovery can't pay. About a third of what freezing costs (−10 terminal, ~−4.5 idle)
+- runs: 10M on the 100M recipe (cap05 + gate05 + idle05, anneal 30M), vs the existing sw10m idle05 run re-evaluated. Read backwards ok + backwards_escape, then gap + clean rate for the cost
+- order: A first. Helps a bit → A2. Nothing → B
+
 
 ### 3. Standing starts
 

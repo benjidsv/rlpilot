@@ -11,6 +11,8 @@ in the UI (kept from the saved view when it's updated).
 """
 
 import argparse
+import json
+import types
 
 import wandb
 import wandb_workspaces.reports.v2 as wr
@@ -184,7 +186,7 @@ def run_sections():
             overlay([drv("return")], "return"),
             overlay([drv(f"reward_{c}") for c in ("progress", "damage", "control", "terminal")],
                     "reward components per episode"),
-            overlay([drv(f"reward_{c}") for c in ("wall", "offroad", "weave", "stuck", "idle", "wrong_way")],
+            overlay([drv(f"reward_{c}") for c in ("wall", "offroad", "weave", "stuck", "idle", "wrong_way", "heading")],
                     "cost terms per episode (0 when off)"),
         ], columns=3),
         section("5 Driving, training episodes", [
@@ -216,6 +218,35 @@ def run_sections():
 
 
 # ---------------------------------------------------------------- saving
+
+
+def _color_each_metric(node) -> None:
+    """Every line plot of several metrics colours each one differently (the UI's "color each metric differently",
+    spec key colorEachMetricDifferently, which the library doesn't expose): otherwise they share the run's colour and
+    differ only by dashes."""
+    if isinstance(node, dict):
+        if node.get("viewType") == "Run History Line Plot" and len(node.get("config", {}).get("metrics", [])) > 1:
+            node["config"]["colorEachMetricDifferently"] = True
+        for v in node.values():
+            _color_each_metric(v)
+    elif isinstance(node, list):
+        for v in node:
+            _color_each_metric(v)
+
+
+_upsert = internal.upsert_view2
+
+
+def _upsert_colored(view):
+    """internal.upsert_view2 with the spec passed through _color_each_metric (it only reads these attributes)."""
+    spec = json.loads(view.spec.model_dump_json(by_alias=True, exclude_none=True))
+    _color_each_metric(spec)
+    dumped = types.SimpleNamespace(model_dump_json=lambda **_: json.dumps(spec))
+    return _upsert(types.SimpleNamespace(spec=dumped, entity=view.entity, project=view.project, name=view.name,
+                                         display_name=view.display_name, id=view.id))
+
+
+internal.upsert_view2 = _upsert_colored  # Workspace.save calls it through the module
 
 
 def build(key, entity):
