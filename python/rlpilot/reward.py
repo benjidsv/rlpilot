@@ -65,7 +65,13 @@ Reward per step, split into components so each can be logged:
 - idle:     -idle_cost per second while the car stands still (speed under IDLE_SPEED) for more than IDLE_GRACE s
   (default 0: off). What stuck_cost meant to charge, without charging the way out: a three-point turn or a reverse
   gains no new best distance for seconds, but it moves. Sitting pays, trying to get going doesn't; a crash only pays
-  the seconds it stands still after it.
+  the seconds it stands still after it. The 10M run (2026-11-26): no change on backwards crashed starts (the eval's mean
+  still sits at ~0.08 m/s facing ~148 deg) and ~1.9% slower on lap 2 than cap05.
+- wrong_way: -wrong_way_cost per second while facing backwards (more than 90 deg from the road, as the lost-control
+  cause; default 0: off). Flat, from the first step. Backwards crashed starts under the std cap sit still (cap05 /
+  idle05 10M: ok 0.00 at 120+ deg, 0.27-0.63 without the cap, but the cap is ~1.3% of lap pace); stuck_cost taught
+  them to turn round (0.00 -> 0.23) but charged every crash (~7% slower). This charges only a car facing the wrong way,
+  which normal driving never is, so turning round is what stops it. 0.5: a 6 s turnaround costs ~3 (2026-11-26).
 
 Termination (fails the episode): no new best distance along the track for NO_PROGRESS_SECONDS (a spin, a reverse out
 of the grass or a three-point turn are all fine, as long as the car gets going again), damage over MAX_DAMAGE, or the
@@ -95,7 +101,7 @@ IDLE_GRACE = 1.0        # s standing still before idle_cost charges (a launch, a
 STUCK_GRACE = 2.0       # s without a new best distance before stuck_cost charges (a standing start gets going in ~1 s)
 OFF_MARGIN = 1.0        # m: the car's half width: with all four wheels off its centre is ~1 m past the edge
 OFF_CAP = 10.0          # m: offroad_cost stops growing here (a car stranded 30 m out isn't 3x worse off)
-COMPONENTS = ("progress", "damage", "control", "terminal", "wall", "offroad", "width", "line", "weave", "stuck", "idle")
+COMPONENTS = ("progress", "damage", "control", "terminal", "wall", "offroad", "width", "line", "weave", "stuck", "idle", "wrong_way")
 LOST_CAUSES = ("contact", "backwards", "far_off")
 FAILURES = ("no_progress", "damage", "race_over", "sim_error")  # reason codes 0.. of terminated episodes
 
@@ -114,7 +120,7 @@ class Reward:
                  offroad_cost: float = 0.0, width_bonus: float = 0.0, line_bonus: float = 0.0,
                  line_target: Callable[[np.ndarray], np.ndarray] | None = None, weave_cost: float = 0.0,
                  straight: Callable[[np.ndarray], np.ndarray] | None = None, stuck_cost: float = 0.0,
-                 idle_cost: float = 0.0):
+                 idle_cost: float = 0.0, wrong_way_cost: float = 0.0):
         """metre_weight(raw) -> [n]: what each metre of progress is worth, relative to the others (None: 1).
         wall_cost: reward lost per step of wall damage at WALL_SPEED, x (speed / WALL_SPEED)^2. offroad_cost: reward
         lost per metre driven and per metre beyond the edge, with all four wheels off. width_bonus: reward per metre of
@@ -124,13 +130,14 @@ class Reward:
         trainer may fade line_bonus too). weave_cost: reward lost per second at a yaw rate of WEAVE_YAW on a long
         straight, x (yaw rate / WEAVE_YAW)^2; straight(raw) -> [n]: 1 where each car is on a long straight, else 0
         (needed when weave_cost > 0). stuck_cost: reward lost per second without progress, after STUCK_GRACE s.
-        idle_cost: reward lost per second standing still, after IDLE_GRACE s."""
+        idle_cost: reward lost per second standing still, after IDLE_GRACE s. wrong_way_cost: reward lost per second
+        facing backwards (cos(angle) < 0)."""
         if line_bonus > 0 and line_target is None:
             raise ValueError("line_bonus needs line_target")
         if weave_cost > 0 and straight is None:
             raise ValueError("weave_cost needs straight")
         self.weave_cost, self.straight = weave_cost, straight
-        self.stuck_cost, self.idle_cost = stuck_cost, idle_cost
+        self.stuck_cost, self.idle_cost, self.wrong_way_cost = stuck_cost, idle_cost, wrong_way_cost
         self.idle_for = np.zeros(n, np.float64)  # s the car has been standing still
         self.dt = step_seconds
         self.line_bonus, self.line_target = line_bonus, line_target
@@ -231,4 +238,6 @@ class Reward:
             speed = np.hypot(raw[:, F["speed_x"]].astype(np.float64), raw[:, F["speed_y"]].astype(np.float64))
             self.idle_for = np.where(on, np.where(speed < IDLE_SPEED, self.idle_for + self.dt, 0.0), self.idle_for)
             self.components[10] = -self.idle_cost * self.dt * ((self.idle_for > IDLE_GRACE) & on)
+        if self.wrong_way_cost > 0:
+            self.components[11] = -self.wrong_way_cost * self.dt * ((np.cos(raw[:, F["angle"]]) < 0) & on)
         return self.components.sum(axis=0), terminated, reason

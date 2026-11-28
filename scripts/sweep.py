@@ -56,6 +56,7 @@ BASE = {
     "weave-cost": 0.0,
     "stuck-cost": 0.0,
     "idle-cost": 0.0,
+    "wrong-way-cost": 0.0,
     "crashed-share": 0.0,
     "std-max": 0.0,
     "noise-beta": 0.0,
@@ -325,6 +326,22 @@ VARIANTS = {
         "std-max": 0.5,
         "idle-cost": 0.5,
         "anneal-timesteps": 100_000_000,
+    },
+    # 2026-11-26: idle05 cost ~1.9% of lap pace and didn't move backwards crashed starts (0.00 at 120+ deg, as cap05):
+    # cap05 + a flat cost per second facing the wrong way instead, which normal driving never pays
+    "auto-both-pressure-gate05-cap05-wrongway05": {
+        "learned-std": True,
+        "gearbox": "auto",
+        "noise-beta": 0.5,
+        "noise-dims": ("steer", "pedal"),
+        "pedal-std-floor": 0.2,
+        "steer-std-floor": 0.1,
+        "wall-cost": 1.0,
+        "offroad-cost": 0.01,
+        "steer-noise-straight": 0.05,
+        "std-max": 0.5,
+        "wrong-way-cost": 0.5,
+        "anneal-timesteps": 30_000_000,
     },
     # 2026-11-25: the cap alone on pressure (colored pedal only, no steer floor, no gate): is the cap the whole win?
     "auto-colored-pressure-cap05": {

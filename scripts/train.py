@@ -189,6 +189,9 @@ class Args:
     idle_cost: float = 0.0
     """reward lost per second standing still (under 0.5 m/s), after 1 s: against sitting after a crash, without
     charging a turnaround or a reverse (which gain no distance for a while, unlike stuck_cost). 0 = off (reward.py)"""
+    wrong_way_cost: float = 0.0
+    """reward lost per second facing backwards (more than 90 deg from the road), flat: against backwards crashed starts
+    sitting still under the std cap, without charging normal crashes as stuck_cost did. 0 = off (reward.py)"""
     crashed_share: float = 0.0
     """share of training starts that are crashed (nearly stopped, facing any way), taken from nominal. 0 = the
     default 0.08 (starts.TRAIN_SHARES)"""
@@ -276,6 +279,7 @@ def make_env(
         stuck_cost=args.stuck_cost,  # rlpilot
         crashed_share=args.crashed_share,  # rlpilot
         idle_cost=args.idle_cost,  # rlpilot
+        wrong_way_cost=args.wrong_way_cost,  # rlpilot
     )
     env = norm = NormalizeObservation(
         env, fixed=observation.FIXED
