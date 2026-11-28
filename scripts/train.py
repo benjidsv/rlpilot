@@ -7,6 +7,7 @@ import json
 import os
 import random
 import time
+from collections import deque  # rlpilot
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from tqdm import tqdm  # rlpilot
 import wandb
 
 from rlpilot import controls, evaluate, obs as observation  # rlpilot
-from rlpilot.env import ENDS, RacingEnv  # rlpilot
+from rlpilot.env import ENDS, FAILURES, RacingEnv  # rlpilot
 from rlpilot.reward import COMPONENTS  # rlpilot
 from rlpilot.starts import KINDS  # rlpilot
 from rlpilot.tracks import Track, allocate, load_split  # rlpilot
@@ -200,11 +201,17 @@ class Args:
     wall contact; without it their car grinded along the walls, a fixed cost made it freeze). 1 = 10 m of progress
     at 40 m/s, 2.5 m at 20. 0 = off (reward.py)"""
     eval_every: int = 10_000_000
-    """steps between two evaluations: the scenario suite's eval_tiers and 1 grid lap per track (capped at
-    evaluate.LAP_CAP), validation and training tracks. The last one plays the whole suite and 2 full laps too"""
+    """steps between two evaluations: the scenario suite's eval_tiers and eval_drives grid drives of 1 lap per track
+    (capped at evaluate.LAP_CAP), validation and training tracks. The last one plays the whole suite and eval_drives
+    drives of 2 full laps too"""
     eval_tiers: tuple[str, ...] = ("nominal", "crashed")
     """tiers of the suite played during the run (the last eval plays all). Over 225 checkpoints of the sweeps, mild
     tracked nominal at 0.97-0.98, perturbed and disturbed at 0.82-0.92; crashed is the one that differs (0.1)"""
+    eval_drives: int = evaluate.DRIVES
+    """grid drives per track at each eval: the first plain (the old single lap, 3_eval/<split>/lap/*), the others with
+    eval_jitter on the actions; all of them give the headline 3_eval/<split>/drives/* (evaluate.summarize_drives)"""
+    eval_jitter: float = evaluate.JITTER
+    """action noise of the jittered drives (1e-5 to 0.1 gave the same rates: it only breaks the coin flips)"""
     eval_workers: int = 48
     """workers of the eval env (results don't depend on it; 48 is the fastest on the Mac's 8 cores)"""
     rollout_threads: int = 1
@@ -414,6 +421,8 @@ class Agent(nn.Module):
 
 
 SPEED = observation.NAMES.index("speed_x / 50")  # rlpilot
+CRASHED = KINDS.index("crashed")  # rlpilot
+FAILED = [float(ENDS.index(f)) for f in FAILURES]  # rlpilot: end codes of a failed episode
 
 
 def powerlaw_noise(beta, n, size, rng):
@@ -523,13 +532,23 @@ def run_eval(
     evaluate.write_results(rows, run_dir / "eval" / f"{step:010d}.csv")
     split = load_split()
     split_of = {t: s for s in ("validation", "train") for t in split[s]}
-    lap_rows = laps.run(policy)
+    drive_rows = evaluate.drives(laps, policy, args.eval_drives, args.eval_jitter)
+    lap_rows = [r for r in drive_rows if r["drive"] == 0]  # the plain drive: the old single lap
     evaluate.write_laps(lap_rows, run_dir / "eval" / f"{step:010d}-laps.csv")
-    metrics = evaluate.summarize(rows) | evaluate.summarize_laps(lap_rows, split_of)
+    evaluate.write_laps(drive_rows, run_dir / "eval" / f"{step:010d}-drives.csv")
+    metrics = evaluate.summarize(rows) | evaluate.summarize_laps(lap_rows, split_of) \
+        | evaluate.summarize_drives(drive_rows, split_of)
     if final:
-        laps2 = evaluate.grid_laps(policy, laps.tracks, laps=2, cap=None)
+        full_laps = evaluate.GridLaps(laps.tracks, laps=2, cap=None)
+        try:
+            drive_rows = evaluate.drives(full_laps, policy, args.eval_drives, args.eval_jitter)
+        finally:
+            full_laps.close()
+        laps2 = [r for r in drive_rows if r["drive"] == 0]
         evaluate.write_laps(laps2, run_dir / "eval" / f"{step:010d}-laps2.csv")
-        metrics |= evaluate.summarize_laps(laps2, split_of, "laps2")
+        evaluate.write_laps(drive_rows, run_dir / "eval" / f"{step:010d}-laps2-drives.csv")
+        metrics |= evaluate.summarize_laps(laps2, split_of, "laps2") \
+            | evaluate.summarize_drives(drive_rows, split_of, "drives2")
     wandb.log(
         {f"3_eval/{k}": v for k, v in metrics.items()}
         | {"5_perf/eval_seconds": time.time() - t0, "global_step": step}
@@ -627,6 +646,7 @@ if __name__ == "__main__":
         else None  # rlpilot: off = probs.sample(), as CleanRL
     torch.set_num_threads(args.rollout_threads)  # rlpilot
     next_eval, best = args.eval_every, -1.0  # rlpilot
+    backwards = deque(maxlen=200)  # rlpilot: did crashed starts facing backwards escape (not fail), the last 200
     suite = evaluate.Suite(
         [r for r in evaluate.load_suite(("validation", "train")) if r["tier"] in args.eval_tiers], args.eval_workers
     )  # rlpilot: the eval's workers, up for the whole run (starting them takes ~12 s)
@@ -720,6 +740,10 @@ if __name__ == "__main__":
                 logs[f"4_driving/{k}"] = np.mean([x[k] for x in ended])
             for code, name in enumerate(ENDS):
                 logs[f"4_driving/end/{name}"] = np.mean([x["end"] == code for x in ended])
+            backwards += [x["end"] not in FAILED for x in ended  # rlpilot: crashed starts facing backwards
+                          if x["kind"] == CRASHED and abs(x["start_yaw"]) >= evaluate.BACKWARDS_YAW]
+            if backwards:  # ~1 such episode per rollout: a window over the last ones
+                logs["4_driving/backwards_escape"] = np.mean(backwards)
             for code, name in enumerate(KINDS):
                 mine = [x for x in ended if x["kind"] == code]
                 if mine:

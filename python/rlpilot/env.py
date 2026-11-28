@@ -361,6 +361,7 @@ class RacingEnv(VectorEnv):
         stats = {
             "return": at_end(self._ret), "steps": at_end(self._len), "seconds": at_end(self.seconds(raw)),
             "distance": at_end(self.reward.raced), "end": np.where(done, end, -1), "kind": at_end(self.starts.kind),
+            "start_yaw": at_end(self.starts.yaw),
             "track": at_end(self.track), "failed_near_start": at_end(terminated & (self.reward.best < NEAR_START)),
             "shifts_per_min": at_end(self._shifts / (steps * self.dt / 60)), "refused_shifts": at_end(self._refused),
             "offroad_frac": at_end(self._off_steps / steps), "mean_speed": at_end(self._speed / steps),

@@ -375,8 +375,11 @@ VARIANTS = {
 }
 
 
+PREFIX = "sw"  # run names: <prefix>[<steps>m]-<variant> (--prefix; "pi" = post-interview runs)
+
+
 def prefix(steps: int) -> str:
-    return "sw" if steps == STEPS else f"sw{steps / 1e6:g}m"
+    return PREFIX if steps == STEPS else f"{PREFIX}{steps / 1e6:g}m"
 
 
 def command(variant: str, seed: int, steps: int) -> list[str]:
@@ -475,7 +478,10 @@ def main():
         help="run length (3M: a 10M schedule's start; more: full schedule)",
     )
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--prefix", default="sw", help="run name prefix (default sw): <prefix>10m-<variant>")
     a = p.parse_args()
+    global PREFIX
+    PREFIX = a.prefix
     variants = a.only or list(VARIANTS)
     todo = [(v, s) for s in a.seeds for v in variants if not finished(v, s, a.steps)]
     out = Path("runs/sweep")

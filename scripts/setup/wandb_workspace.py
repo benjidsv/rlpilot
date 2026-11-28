@@ -62,24 +62,32 @@ def tiers(split, outcome):
 
 
 def compare_sections():
-    v = "validation"
+    v, t = "validation", "train"
     return [
-        section("1 Verdict: better, faster, still recovering", [
-            chart(ev(v, "nominal/survival"), "nominal survival, validation (selects best.pt)", rate=True),
-            chart(ev(v, "lap/pace"), "lap pace from the grid, validation (1 = the bot)"),
-            chart(ev(v, "crashed/completion"), "crashed completion, validation (recovery)", rate=True),
-            chart(ev(v, "lap/clean"), "lap distance before losing control, validation", rate=True),
-        ], columns=4),
+        section("1 Verdict, validation: K grid drives per track (gap + clean rate: read together)", [
+            chart(ev(v, "drives/gap"), "gap to the bot, % (+ = faster), clean road past 500 m"),
+            chart(ev(v, "drives/clean_rate"), "clean rate: drives without losing control", rate=True),
+            chart(ev(v, "drives/finish_rate"), "finish rate: drives that went the whole way", rate=True),
+            chart(ev(v, "drives/start_delta"), "standing start: s behind the bot at 200 m (+ = slower)"),
+            chart(ev(v, "crashed/backwards_completion"), "recovery facing backwards (suite, 120+ deg)", rate=True),
+            chart(drv("backwards_escape"), "training: backwards crashed starts that escaped (last 200)", rate=True),
+        ], columns=3),
         section("2 Generalization: train vs validation", [
-            chart(ev("train", "nominal/survival"), "nominal survival, train", rate=True),
-            chart(ev(v, "nominal/survival"), "nominal survival, validation", rate=True),
-            chart(ev("train", "lap/pace"), "lap pace, train"),
-            chart(ev(v, "lap/pace"), "lap pace, validation"),
-            chart(ev("train", "lap/completion"), "lap completion, train", rate=True),
-            chart(ev(v, "lap/completion"), "lap completion, validation", rate=True),
-            chart(ev("train", "lap/clean"), "lap clean, train", rate=True),
-            chart(ev(v, "lap/clean"), "lap clean, validation", rate=True),
+            *[chart(ev(s_, "drives/gap"), f"gap %, {s_}") for s_ in (t, v)],
+            *[chart(ev(s_, "drives/clean_rate"), f"clean rate, {s_}", rate=True) for s_ in (t, v)],
+            *[chart(ev(s_, "drives/finish_rate"), f"finish rate, {s_}", rate=True) for s_ in (t, v)],
+            *[chart(ev(s_, "drives/start_delta"), f"start delta at 200 m (s), {s_}") for s_ in (t, v)],
         ], columns=4),
+        section("Diagnostics: the scenario suite and the single plain lap (when it isn't learning)", [
+            chart(ev(v, "nominal/survival"), "nominal survival, validation (selects best.pt)", rate=True),
+            chart(ev(t, "nominal/survival"), "nominal survival, train", rate=True),
+            chart(ev(v, "crashed/completion"), "crashed completion, validation (recovery)", rate=True),
+            chart(ev(v, "pace"), "scenario pace, validation (from a launch: reads low)"),
+            chart(ev(v, "lap/pace"), "plain lap pace from the grid, validation (1 = the bot)"),
+            chart(ev(v, "lap/clean"), "plain lap distance before losing control, validation", rate=True),
+            chart(ev(t, "lap/completion"), "plain lap completion, train", rate=True),
+            chart(ev(v, "lap/completion"), "plain lap completion, validation", rate=True),
+        ], columns=4, open_=False),
         section("3 Robustness by tier, validation (mild, perturbed, disturbed: final eval only)",
                 tiers(v, "survival") + tiers(v, "completion"), columns=5),
         section("4 How it fails", [
@@ -141,20 +149,28 @@ def run_sections():
         for tier in SUITE_TIERS
     ]
     return [
-        section("1 Headline", [
+        section("1 Headline: K grid drives per track (gap + clean rate: read together)", [
+            overlay([ev(t, "drives/gap"), ev(v, "drives/gap")], "gap to the bot, %, train vs validation (+ = faster)"),
+            overlay([ev(s_, f"drives/{k}") for s_ in (t, v) for k in ("clean_rate", "finish_rate")],
+                    "clean rate and finish rate, train and validation", rate=True),
+            overlay([ev(t, "drives/start_delta"), ev(v, "drives/start_delta")],
+                    "standing start: s behind the bot at 200 m, train vs validation"),
+            overlay([ev(v, "crashed/backwards_completion"), ev(t, "crashed/backwards_completion"),
+                     drv("backwards_escape")],
+                    "recovery facing backwards: suite (validation, train) and training starts", rate=True),
+        ], columns=4),
+        section("Diagnostics: the scenario suite and the single plain lap", [
             overlay([ev(v, f"nominal/{k}") for k in ("survival", "survival_lo", "survival_hi")],
                     "nominal survival, validation, with its 90% interval over tracks", rate=True),
             overlay([ev(t, f"nominal/{k}") for k in ("survival", "survival_lo", "survival_hi")],
                     "nominal survival, train, with its 90% interval over tracks", rate=True),
-            overlay([ev(t, "lap/pace"), ev(v, "lap/pace")], "lap pace from the grid, train vs validation (1 = the bot)"),
+            overlay([ev(t, "lap/pace"), ev(v, "lap/pace")], "plain lap pace from the grid, train vs validation"),
             overlay([ev(v, "crashed/completion"), ev(t, "crashed/completion")],
                     "recovery: crashed completion, validation vs train", rate=True),
-            overlay([ev(v, "crashed/backwards_completion"), ev(t, "crashed/backwards_completion")],
-                    "recovery facing backwards (crashed, 120+ deg), validation vs train", rate=True),
-            overlay([ev(s, f"lap/{k}") for s in (v, t) for k in ("completion", "clean")],
-                    "laps: completion and clean distance, validation and train", rate=True),
-            overlay([ev(t, "pace"), ev(v, "pace")], "scenario pace (launched at the bot's speed in a high gear)"),
-        ], columns=3),
+            overlay([ev(s_, f"lap/{k}") for s_ in (v, t) for k in ("completion", "clean")],
+                    "plain lap: completion and clean distance, validation and train", rate=True),
+            overlay([ev(t, "pace"), ev(v, "pace")], "scenario pace (from a launch: reads low)"),
+        ], columns=3, open_=False),
         section("2 Tiers, validation: survival, completion, clean", by_tier(v), columns=5),
         section("3 How it fails", [
             overlay([drv(f"end/{e}") for e in ENDS], "how training episodes end", rate=True, stacked=True),
