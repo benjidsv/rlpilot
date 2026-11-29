@@ -107,8 +107,108 @@ So, the std cap seems to make it harder, but not impossible, it is sometimes lea
 
 ### 3. Standing starts
 
+Actually, this was an eval artifact (when replaying, the bot delta is calculated using the flying lap, so standing starts are always slower - however with a fair comparison, the agent is actually equal or a bit better).
+
 
 ### Deffered ideas
 
 Some ideas do not fit this pass, but they may still be valuable:
 - disturbing the policy (what the white noise was for in 1.): sensor noise, control delay, grip changes or one off disturbances (eg a car hits you)
+- lifting the std cap at low speed
+- single track ceiling runs (to know the optimal traj and compare)
+- opponents (probably for v3)
+
+## Runs (round 1)
+
+acontrol = sw10m idle05 re-evaluated (pi-idle05-10m). back ok = suite crashed starts facing 120+ deg (146). train escape = the same in training episodes (new metric, the control predates it)
+
+**A: pure potential, k 5** (pi10m-...-headpot5)
+
+| at 10M | gap tr / va | clean tr / va | finish tr / va | back ok | crashed | nominal surv tr / va |
+|---|---|---|---|---|---|---|
+| control | +0.6 / -1.3 | 0.52 / 0.83 | 0.98 / 1.00 | 0.00 | 0.45 | 0.86 / 0.92 |
+| A | +2.5 / +0.7 | 0.41 / 0.67 | 0.95 / 0.83 | 0.38 | 0.74 | 0.83 / 0.86 |
+
+- verdict: helps, mildly / unclear -> A2 next then B
+
+**A2: potential kept at failures, k 5** (pi10m-...-headpot5-impure)
+
+| at 10M | gap tr / va | clean tr / va | finish tr / va | back ok | crashed | nominal surv tr / va |
+|---|---|---|---|---|---|---|
+| control | +0.6 / -1.3 | 0.52 / 0.83 | 0.98 / 1.00 | 0.00 | 0.45 | 0.86 / 0.92 |
+| A2 | +0.8 / +0.5 | 0.27 / 0.83 | 0.77 / 0.88 | 0.00 | 0.45 | 0.80 / 0.93 |
+
+- verdict: no. the extra pressure (~0.29 k) is too small, as expected
+
+**B: best alignment since the last backwards onset, k 5** (pi10m-...-headbest5)
+
+| at 10M | gap tr / va | clean tr / va | finish tr / va | back ok | crashed | nominal surv tr / va |
+|---|---|---|---|---|---|---|
+| control | +0.6 / -1.3 | 0.52 / 0.83 | 0.98 / 1.00 | 0.00 | 0.45 | 0.86 / 0.92 |
+| B | +0.1 / -1.1 | 0.38 / 0.67 | 0.91 / 0.92 | 0.51 | 0.72 | 0.81 / 0.91 |
+
+- the bias: as expected this method introduces bias - early on, spinning paid more than driving. my "can't be farmed" assumed a spin costs 10+ of progress; for a slow early car it costs ~nothing. Potential fix: spin = -k, coming back = +k: a self-made spin nets 0, so no farming at any speed
+- verdict: works, will run other seeds
+
+With 3 seeds:
+
+| | gap tr / va | clean tr / va | finish tr / va | back ok | crashed |
+|---|---|---|---|---|---|
+| control | +1.8 / -0.6 | 0.45 / 0.57 | 0.88 / 0.75 | 0.01 | 0.49 |
+| B | -0.4 / -1.6 | 0.38 / 0.61 | 0.89 / 0.86 | 0.57 | 0.72 |
+
+- backwards: fixed on 3/3 seeds (0.51 / 0.60 / 0.59 vs 0.00 / 0.00 / 0.03), and it holds once learnt
+- the pace loss lines up with the farming phase: every B seed spent 2-4M spinning before driving, so at 10M it's a 6-8M run
+- this confirms the previous hypothesis about farming, so next is the net cost mentionned above
+
+
+**Control vs B vs B net, 3 seeds, mean at 10M**
+
+| | gap tr / va | clean tr / va | finish tr / va | back ok | crashed |
+|---|---|---|---|---|---|
+| control | +1.8 / -0.6 | 0.45 / 0.57 | 0.88 / 0.75 | 0.01 | 0.49 |
+| B | -0.4 / -1.6 | 0.38 / 0.61 | 0.89 / 0.86 | 0.57 | 0.72 |
+| B net | +2.1 / +1.0 | 0.52 / 0.88 | 0.93 / 1.00 | 0.14 | 0.60 |
+
+- B: the only one that reliably recovers backwards, but pays ~2% pace for its spinning phase
+- B net: the best driver of everything so far (pace, clean, finish all >= control, val clean 0.88 vs 0.57), recovery only partly (0.05 / 0.09 / 0.28, unstable)
+- open question for us: B's recovery needs the spin practice. ideas: B first then fade the onset cost in (keep the practice, drop the farming later), or more backwards starts after all (the practice is what was missing, not the incentive?). And do the cleaner laps come from the onset cost alone ? (next)
+
+
+**Round 1: Final table, 3 seeds, mean at 10M**
+
+| | gap tr / va | clean tr / va | finish tr / va | back ok | crashed |
+|---|---|---|---|---|---|
+| control | +1.8 / -0.6 | 0.45 / 0.57 | 0.88 / 0.75 | 0.01 | 0.49 |
+| B | -0.4 / -1.6 | 0.38 / 0.61 | 0.89 / 0.86 | 0.57 | 0.72 |
+| B net | +2.1 / +1.0 | 0.52 / 0.88 | 0.93 / 1.00 | 0.14 | 0.60 |
+| spin cost alone | +1.8 / -0.1 | 0.53 / 0.71 | 0.93 / 0.93 | 0.08 | 0.55 |
+
+- the spin cost alone gives most of net's cleaner driving on train (clean 0.45 -> 0.53, finish 0.88 -> 0.93), pace unchanged. charging spins = fewer spins, makes sense
+- net adds a bit on top (val clean 0.88 vs 0.71, val gap +1.0 vs -0.1, back ok 0.14 vs 0.08), but val is 6 tracks: within the seed noise
+- recovery: only B (0.57) really fixes it, and it needs its spinning phase. nothing else gets above ~0.15 on average
+- my read: the turnaround needs practice (lots of being backwards), the incentive alone isn't enough. B got the practice by farming spins; net and the controls don't get it
+
+### Runs (round 2)
+
+testing the two hypotheses, 3 seeds each, 10M, same base:
+- **ramp**: B alone until 4M (its spinning = the practice), then the spin cost ramps 0 -> 5 from 4M to 8M (`--lost-control-ramp 4000000 8000000`). This let's the agent practice spins and then drive.
+- **net crash25**: B net + crashed starts 25% instead of 8% (backwards ~8% of starts instead of ~2.7%, taken from nominal 50 -> 33%). This let's the agent directly practice crashed scenarios + onset cost.
+- **crash25**: the control + crashed 25%. practice alone, no heading term. Control for net crash25
+
+**Table, 3 seeds, mean at 10M**
+
+| | gap tr / va | clean tr / va | finish tr / va | back ok | crashed |
+|---|---|---|---|---|---|
+| control | +1.8 / -0.6 | 0.45 / 0.57 | 0.88 / 0.75 | 0.01 | 0.49 |
+| B | -0.4 / -1.6 | 0.38 / 0.61 | 0.89 / 0.86 | 0.57 | 0.72 |
+| B net | +2.1 / +1.0 | 0.52 / 0.88 | 0.93 / 1.00 | 0.14 | 0.60 |
+| ramp | -0.9 / -2.5 | 0.50 / 0.76 | 0.92 / 0.92 | 0.59 | 0.76 |
+| net crash25 | +0.3 / -0.8 | 0.45 / 0.75 | 0.94 / 0.94 | 0.74 | 0.82 |
+| crash25 | -1.6 / -3.9 | 0.37 / 0.65 | 0.88 / 0.85 | 0.83 | 0.89 |
+
+- practice was the missing part: both crash25 variants recover on 3/3 seeds from 2-4M, no farming, and it holds (no forgetting)
+- ramp: keeps B's recovery but also its farming phase, which can last until the cost is full (s3: 8M). no
+- net crash25: best balance. back ok 0.74 (control 0.01), clean / finish level or better than the control, ~1.5% slower than the control on train
+- crash25: best recovery (0.83) but ~3% slower and less clean. the heading + spin cost on top buys back pace and clean
+- the pace cost is likely just less lap driving in 10M (nominal starts 50 -> 33%). unknown if it closes on a longer run

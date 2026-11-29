@@ -193,6 +193,10 @@ class Args:
     wrong_way_cost: float = 0.0
     """reward lost per second facing backwards (more than 90 deg from the road), flat: against backwards crashed starts
     sitting still under the std cap, without charging normal crashes as stuck_cost did. 0 = off (reward.py)"""
+    lost_control_ramp: tuple[int, int] = (0, 0)
+    """steps (from, full): lost_control_cost is 0 until `from`, then rises linearly to its value at `full` (0 0 =
+    always at its value). For B then the spin cost: the heading reward's early spinning is the turnaround practice,
+    the cost then takes the farming away (2026-11-29)"""
     heading_potential: float = 0.0
     """potential-based heading reward for backwards recovery: gamma Phi(s') - Phi(s), Phi = -k (1 - cos(angle)) / 2
     (0 facing down the road, -k backwards). 0 = off (reward.py)"""
@@ -675,6 +679,10 @@ if __name__ == "__main__":
             )  # rlpilot: was / args.num_iterations
             lrnow = frac * args.learning_rate
             optimizer.param_groups[0]["lr"] = lrnow
+        if args.lost_control_ramp[1] > 0:  # rlpilot: --lost-control-ramp, like width_fade
+            lo, hi = args.lost_control_ramp
+            done_steps = (iteration - 1) * args.batch_size
+            norm.env.reward.lost_cost = args.lost_control_cost * min(1.0, max(0.0, (done_steps - lo) / max(hi - lo, 1)))
         if args.width_fade > 0:  # rlpilot: --width-fade, set before the rollout (the env computes the reward)
             norm.env.reward.width_bonus = args.width_bonus * max(0.0, 1.0 - (iteration - 1) * args.batch_size
                                                                  / args.width_fade)
