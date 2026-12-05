@@ -3,7 +3,8 @@
     uv run python scripts/setup/wandb_workspace.py            # creates or updates both views, prints their links
 
 - "Compare setups": runs grouped by --exp-name (the seeds of one setup), each chart one metric as the mean over seeds
-  with a min-max band, most telling first.
+  with a min-max band, most telling first. Headline (8): validation on top (gap, losses /100 km, clean, backwards),
+  train below (gap, losses /100 km, clean, spots).
 - "One run": no grouping, related metrics overlaid on one chart; tick one run at a time.
 
 The script owns the charts and the view settings. Which runs are shown, filters and colours are left as you set them
@@ -66,18 +67,22 @@ def tiers(split, outcome):
 def compare_sections():
     v, t = "validation", "train"
     return [
-        section("1 Verdict, validation: K grid drives per track (gap + clean rate: read together)", [
-            chart(ev(v, "drives/gap"), "gap to the bot, % (+ = faster), clean road past 500 m"),
-            chart(ev(v, "drives/clean_rate"), "clean rate: drives without losing control", rate=True),
-            chart(ev(v, "drives/finish_rate"), "finish rate: drives that went the whole way", rate=True),
-            chart(ev(v, "drives/start_delta"), "standing start: s behind the bot at 200 m (+ = slower)"),
-            chart(ev(v, "crashed/backwards_completion"), "recovery facing backwards (suite, 120+ deg)", rate=True),
-            chart(drv("backwards_escape"), "training: backwards crashed starts that escaped (last 200)", rate=True),
-        ], columns=3),
-        section("2 Generalization: train vs validation", [
-            *[chart(ev(s_, "drives/gap"), f"gap %, {s_}") for s_ in (t, v)],
-            *[chart(ev(s_, "drives/clean_rate"), f"clean rate, {s_}", rate=True) for s_ in (t, v)],
+        section("1 Headline: validation (top) and train (bottom), 4 drives per track (grid lap + 3 flying)", [
+            chart(ev(v, "drives/gap"), "gap to the bot %, validation (+ = faster; grid lap)"),
+            chart(ev(v, "drives/losses_100km"), "losses of control per 100 km, validation (all drives)"),
+            chart(ev(v, "drives/clean_rate"), "clean rate, validation: drives without losing control", rate=True),
+            chart(ev(v, "crashed/backwards_completion"), "recovery facing backwards, validation (suite, 120+ deg)",
+                  rate=True),
+            chart(ev(t, "drives/gap"), "gap to the bot %, train (+ = faster; grid lap)"),
+            chart(ev(t, "drives/losses_100km"), "losses of control per 100 km, train (all drives)"),
+            chart(ev(t, "drives/clean_rate"), "clean rate, train", rate=True),
+            chart(ev(t, "drives/spots"), "spots, train: distinct places it loses control (read with finish rate)"),
+        ], columns=4),
+        section("2 Generalization and the rest of the drives: train vs validation", [
+            *[chart(ev(s_, "drives/gap_flying"), f"gap %, flying drives vs the bot's best lap, {s_}") for s_ in (t, v)],
             *[chart(ev(s_, "drives/finish_rate"), f"finish rate, {s_}", rate=True) for s_ in (t, v)],
+            chart(ev(v, "drives/spots"), "spots, validation"),
+            chart(drv("backwards_escape"), "training: backwards crashed starts that escaped (last 200)", rate=True),
             *[chart(ev(s_, "drives/start_delta"), f"start delta at 200 m (s), {s_}") for s_ in (t, v)],
         ], columns=4),
         section("Diagnostics: the scenario suite and the single plain lap (when it isn't learning)", [
@@ -106,6 +111,7 @@ def compare_sections():
             chart(drv("damage"), "damage per episode"),
             chart(drv("shifts_per_min"), "shifts per minute"),
             chart(drv("refused_shifts"), "refused shifts"),
+            chart(drv("spot_start_share"), "starts moved before a mistake spot (--mistake-share)", rate=True),
         ], columns=3),
         section("6 PPO health", [
             chart(ppo("entropy"), "entropy"),
@@ -117,7 +123,11 @@ def compare_sections():
             chart(ppo("std_pressure_steer_fast"), "std pressure, steer, above 40 m/s (< 0: noise costs)"),
             chart(ppo("std_pedal"), "action std, pedal"),
             chart(ppo("explained_variance"), "explained variance (critic)"),
-            chart(ppo("approx_kl"), "approx KL (update size)"),
+            chart(ppo("kl_last_epoch"), "KL, last epoch mean (update size)"),
+            chart(ppo("kl_first_epoch"), "KL, first epoch mean"),
+            chart(ppo("approx_kl"), "approx KL, one minibatch (CleanRL's; noisy)"),
+            chart(ppo("kl_start"), "KL before any step (must be 0: rollout vs update)"),
+            chart(ppo("epochs_done"), "epochs done per update (< update-epochs: target-kl stopped it)"),
             chart(ppo("clipfrac"), "clip fraction", rate=True),
         ], columns=3),
         section("7 PPO losses", [
@@ -151,12 +161,17 @@ def run_sections():
         for tier in SUITE_TIERS
     ]
     return [
-        section("1 Headline: K grid drives per track (gap + clean rate: read together)", [
-            overlay([ev(t, "drives/gap"), ev(v, "drives/gap")], "gap to the bot, %, train vs validation (+ = faster)"),
-            overlay([ev(s_, f"drives/{k}") for s_ in (t, v) for k in ("clean_rate", "finish_rate")],
-                    "clean rate and finish rate, train and validation", rate=True),
+        section("1 Headline: 4 drives per track (grid lap + 3 flying), train vs validation", [
+            overlay([ev(t, "drives/gap"), ev(v, "drives/gap")], "gap to the bot %, grid lap (+ = faster)"),
+            overlay([ev(t, "drives/gap_flying"), ev(v, "drives/gap_flying")],
+                    "gap %, flying drives vs the bot's best lap"),
+            overlay([ev(t, "drives/losses_100km"), ev(v, "drives/losses_100km")], "losses of control per 100 km"),
+            overlay([ev(t, "drives/spots"), ev(v, "drives/spots")],
+                    "spots: distinct places it loses control (read with finish rate)"),
+            overlay([ev(t, "drives/clean_rate"), ev(v, "drives/clean_rate")], "clean rate", rate=True),
+            overlay([ev(t, "drives/finish_rate"), ev(v, "drives/finish_rate")], "finish rate", rate=True),
             overlay([ev(t, "drives/start_delta"), ev(v, "drives/start_delta")],
-                    "standing start: s behind the bot at 200 m, train vs validation"),
+                    "standing start: s behind the bot at 200 m"),
             overlay([ev(v, "crashed/backwards_completion"), ev(t, "crashed/backwards_completion"),
                      drv("backwards_escape")],
                     "recovery facing backwards: suite (validation, train) and training starts", rate=True),
@@ -196,6 +211,7 @@ def run_sections():
             overlay([drv("offroad_frac")], "time off the track", rate=True),
             overlay([drv("damage")], "damage per episode"),
             overlay([drv("shifts_per_min"), drv("refused_shifts")], "shifts per minute, refused shifts"),
+            overlay([drv("spot_start_share")], "starts moved before a mistake spot (--mistake-share)", rate=True),
         ], columns=3),
         section("6 PPO", [
             overlay([ppo("std_steer"), ppo("std_steer_applied"), ppo("std_pedal")], "action std, steer and pedal"),
@@ -205,7 +221,10 @@ def run_sections():
                      ppo("std_pressure_pedal_fast")], "std pressure (A x (z^2 - 1); < 0: noise costs)"),
             overlay([ppo("entropy")], "entropy"),
             overlay([ppo("explained_variance")], "explained variance (critic)"),
-            overlay([ppo("approx_kl")], "approx KL"),
+            overlay([ppo("kl_first_epoch"), ppo("kl_last_epoch"), ppo("approx_kl")],
+                    "KL: first and last epoch means, CleanRL's one-minibatch approx_kl"),
+            overlay([ppo("kl_start")], "KL before any step (must be 0)"),
+            overlay([ppo("epochs_done")], "epochs done per update"),
             overlay([ppo("clipfrac")], "clip fraction", rate=True),
             overlay([ppo("value_loss")], "value loss"),
             overlay([ppo("policy_loss")], "policy loss"),
