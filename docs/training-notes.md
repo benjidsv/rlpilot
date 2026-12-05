@@ -420,6 +420,9 @@ W&B: `4_driving/mistake_share`. Arm 2 if needed: more steps.
 
 **Architecture** (Mac only for now): bigger MLP, frame stacking as a cheap memory test before RNNs.
 
+**Speed** (2026-12-05): a 20M run takes 22 min on the desktop (was 35), 3 seeds at once ~27 min; heavy or
+recurrent models go to the desktop. Details, settings per machine and what's left: [speed.md](speed.md).
+
 ## Runs
 
 | run | gap tr / va | clean tr / va | losses /100km tr / va | spots tr / va | back ok | notes |
