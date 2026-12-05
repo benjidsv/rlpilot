@@ -409,7 +409,73 @@ Pace recovery, arm 1 (running, tr-queue12.sh): **m3-fade10**, `--mistake-fade 10
 0.3 -> 0 linearly over 10-20M, so the end of the run (the LR decay, where the pace is made) drives the normal starts.
 W&B: `4_driving/mistake_share`. Arm 2 if needed: more steps.
 
-## 7. Next (planned)
+**Result: no pace back. Drop.** Paired with the m3 seed of the same number (identical to 10M):
+
+| seed | gap tr: m3 -> fade | losses tr: m3 -> fade | gap va: m3 -> fade |
+|---|---|---|---|
+| 1 | +3.8 -> +4.2 | 16.7 -> 21.0 | +3.1 -> +3.8 |
+| 2 | +2.0 -> +2.3 | 14.6 -> 13.1 | +1.3 -> +1.8 |
+| 3 | +1.3 -> +1.0 | 15.1 -> 17.0 | +2.4 -> +1.1 |
+
+- pace +0.2 on average (+0.4, +0.3, -0.2): nothing like the ~2% m3 gave up
+- losses +1.6 on average: some of the safety goes with the fade
+- so the pace cost isn't made by the start mix at the end of the run; what the policy became in the first half stays.
+  Arm 2 (m3-40m, 3 seeds, after m3-sev) tests whether steps buy it back
+
+**Same seed = same run, on the Mac.** m3-fade10 seeds 1-2 match e4-mistake03 seeds 1-2 checkpoint for checkpoint up
+to 10M, where the fade starts. So an arm that changes something late (a fade, a schedule) is a paired comparison
+with the baseline's seed (the difference after the change point is the arm plus chaos from there). An arm that
+changes step 0 (spot picking, the encoder) is not: chaos takes over within the first updates.
+
+**Spot picking (m3-sev, tr-queue13.sh):** `--mistake-memory 128` (was 32: ~40 min of training
+per track) and `--mistake-scrape-weight 0.25`: a spot is picked with probability proportional to its weight, 1 for a
+spin or an off, 0.25 for a wall contact alone; a contact that turns into a spin within the same 100 m is upgraded to 1.
+Uniform picking over entries already weighs a corner by how often it fails; this weighs by how badly. Smoke-tested
+(8 tracks, a wobbly scripted driver: both weights recorded, starts move).
+
+**Result: worse. Drop.** Not paired (the change acts from step 0), so against all 6 m3 seeds:
+
+| | m3-sev s1 / s2 / s3 | m3 (6 seeds) |
+|---|---|---|
+| losses /100km tr | 17.5 / 27.3 / 17.9 | 10.8-16.7 (mean 14.3) |
+| losses /100km va | 8.0 / 10.2 / 1.8 | 0-6.3 |
+| clean tr | 0.59 / 0.38 / 0.60 | 0.59-0.74 |
+| gap tr | +1.7 / +3.5 / +3.7 | median +1.8 |
+
+- every sev seed has more train losses than every m3 seed (permutation p = 1/84 = 0.012): most of what mistake
+  starts bought is gone, and no pace for it
+- two changes at once, so no attribution. My suspect is the memory: 128 entries per track keep spots the policy has
+  long fixed (~2.5 h of training at today's onset rates), so the starts drift away from the current mistakes. The
+  weight only reshuffles within that. A later test, if any: memory 32 + weight 0.25 alone
+
+## 8. Conv encoder (built 2026-12-05)
+
+`--encoder conv` (train.PointEncoder), `--lookahead-step` (obs.configure):
+- the lookahead points as a strip [channels, points]: left x, left y, right x, right y (+ heights with --obs-height).
+  The car's 21 inputs pass by it
+- 3 conv layers along the points, 32 filters, kernel 5 (the 2nd and 3rd stride 2), then a linear layer to 128
+  features; car inputs + features -> the usual 2 x 256 MLP. One encoder for the actor, one for the critic (as the MLP
+  has today)
+- `--lookahead-step 5`: 65 points every 5 m from -20 to 300 (a conv wants an even grid). 0 = today's 21 uneven
+  points. Heights fit as one more channel, not 21-42 more flat inputs
+- inputs keep the running normalization per input, as today (so the conv doesn't see one scale per channel: a
+  possible later change)
+- old checkpoints load unchanged (the MLP path builds the same layers in the same order); eval.py reads the new args
+- speed: torch's Conv1d on the Mac's CPU is pathological (690 ms for a [1536, 4, 65] minibatch fwd+bwd). Conv1dMM
+  computes the same thing as unfold + one matmul (45 ms, identical results). Still, measured with a run going on: ~2
+  h per run with 21 points, ~3 h with 65 (MLP: 38 min). The Mac GPU (MPS) does the update in ~10-15 ms per
+  minibatch, but splitting rollout (CPU) and update (GPU) devices is a train.py change I left alone while the user
+  works on the desktop speed. The desktop's CUDA makes this cheap
+- plan (user, 2026-12-05): the conv arms go to the desktop, 3 seeds in parallel, updates on CUDA (rollouts stay on
+  the CPU: faster there). The user is speeding up the desktop path now. The Mac takes pace recovery arm 2 instead:
+  **m3-40m** (3 seeds, LR decay over 40M, ~75 min a run, tr-queue14.sh after m3-sev)
+
+**Mac after the user's speed commit (6534101, 2026-12-05):** bench_speed.sh (m3 settings, 22 updates, idle Mac),
+training steps/s: defaults 12.7k (old code ~9.4k), 8 update threads 12.9k, update-compile 10.5k (10.4k with 8
+threads), update on MPS 12.3k, old spin values 12.7k (so spin 0 is right here too). Two runs at once: 11.5k + 11.4k =
+22.9k (1.8x one run). torch 2.14.1, 6 ATen/OpenMP threads of 8. m3-40m then went 3 seeds at once (tr-queue15.sh).
+
+## 9. Next (planned)
 
 - give more workers to the tracks with more spots (the other way to spend samples where they matter)
 
@@ -451,4 +517,10 @@ recurrent models go to the desktop. Details, settings per machine and what's lef
 | e4-mistake05 s1 | +0.2 / +0.4 | 0.35 / 0.50 | 27.0 / 12.5 | 76 / 10 | 0.80 / 0.75 | bad all run (nominal survival 0.54) |
 | e4-mistake05 s2 | +1.5 / +0.8 | **0.73** / 0.75 | **12.1** / 8.0 | 29 / 4 | 0.75 / 0.73 | lowest train losses of any run |
 | e4-mistake05 s3 | +3.7 / +3.3 | 0.59 / 0.92 | 15.3 / 1.8 | 38 / 2 | 0.70 / 0.69 | rerun (1st try: worker crash at 10M, torino left the RACE state) |
+| m3-fade10 s1 | +4.2 / +3.8 | 0.51 / 0.92 | 21.0 / 1.8 | 48 / 2 | 0.84 / 0.85 | = m3 s1 to 10M |
+| m3-fade10 s2 | +2.3 / +1.8 | 0.67 / 0.75 | 13.1 / 7.1 | 30 / 3 | 0.79 / 0.85 | |
+| m3-fade10 s3 | +1.0 / +1.1 | 0.59 / 0.79 | 17.0 / 4.5 | 33 / 2 | 0.89 / 0.90 | |
+| m3-sev s1 | +1.7 / +1.4 | 0.59 / 0.79 | 17.5 / 8.0 | 39 / 3 | 0.79 / 0.69 | memory 128 + scrape weight 0.25 |
+| m3-sev s2 | +3.5 / +1.4 | 0.38 / 0.54 | 27.3 / 10.2 | 56 / 6 | 0.88 / 0.85 | |
+| m3-sev s3 | +3.7 / +3.1 | 0.60 / 0.92 | 17.9 / 1.8 | 39 / 2 | 0.80 / 0.81 | |
 | e4-h512 s2 | +1.7 / +2.2 | 0.57 / **1.00** | 18.6 / **0.0** | 39 / 0 | 0.88 / 0.88 | stuck at -10 to 10M, then +11 in 2M; slow and safe |
