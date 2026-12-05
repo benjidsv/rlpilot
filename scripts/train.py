@@ -266,9 +266,17 @@ class Args:
     a CUDA graph and replayed, instead of launching its ~300 small kernels one by one from Python (desktop,
     2026-12-05: 88 -> 19 ms per update). Adam runs foreach + capturable instead of fused: the floats round a little
     differently, the same algorithm"""
+    rollout_device: str = "cpu"
+    """where the rollout's policy runs: cpu, or cuda (needs a CUDA update device: the rollout reads the learner's
+    weights in place). On CUDA the whole policy call (forward, sampling) is one captured CUDA graph, replayed each
+    step: without it, its ~50 kernel launches make CUDA slower than the CPU (desktop, 2026-12-05, 48 envs: 1.6 ms a
+    step eager, 0.37 on the CPU, 0.16 as a graph; heavier or recurrent policies gain far more): one run 22.1k -> 24.9k
+    steps/s. Not with several runs at once: they queue for the GPU (3 runs: 58.5k in all on the CPU, 54k on CUDA). The
+    shift and Gaussian draws then come from the GPU's generator: the same distribution, another random stream"""
     update_compile: bool = False
     """torch.compile the minibatch's losses (not with --cuda-graph). CPU, desktop: 291 -> 227 ms per update at 4
-    threads, 226 -> 192 at 8; ~10 s of compiling at the start"""
+    threads, 226 -> 192 at 8; ~10 s of compiling at the start. Slower on the Mac (8 cores, 2026-12-05: 12.7k -> 10.5k
+    steps/s), where --update-threads 8 and --update-device mps don't help either (12.9k, 12.3k)"""
     spin_us: int = 0
     """training workers: µs of busy-waiting for the next command before sleeping (env.py: 0 is as fast for one run on
     the desktop, and much faster with several runs at once; was 50)"""
@@ -672,6 +680,44 @@ class GraphedStep:
         return [t.clone() for t in self.out]  # the next replay overwrites the outputs
 
 
+class GraphedPolicy:
+    """rlpilot: --rollout-device cuda. The rollout's policy call (agent.get_action_and_value, sampling included)
+    captured once as a CUDA graph on fixed input buffers, replayed each step. It reads `net`'s parameters in place, so
+    it follows the update without recapturing. Returns CPU tensors (action, logprob, value, std, mean)."""
+
+    def __init__(self, net, n: int, obs_dim: int, device, noise: bool):
+        self.net = net
+        self.x = torch.zeros(n, obs_dim, device=device)
+        self.scale, self.mask = torch.ones(n, device=device), torch.ones(n, device=device)
+        self.noise = torch.zeros(n, 2, device=device) if noise else None
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(side):
+            for _ in range(3):  # warm-up outside the graph (no state changes: only draws)
+                self._call()
+        torch.cuda.current_stream().wait_stream(side)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(self.graph):
+            self.out = self._call()
+        self.host = torch.empty(self.out.shape, pin_memory=True)  # one copy back per step
+
+    def _call(self):
+        action, logprob, _, value = self.net.get_action_and_value(self.x, steer_scale=self.scale, shift_mask=self.mask,
+                                                                  noise=self.noise, entropy=False)
+        return torch.cat([action, logprob[:, None], value, self.net.last_std, self.net.last_mean], 1)
+
+    def __call__(self, x, scale, mask, noise):
+        self.x.copy_(x)
+        self.scale.copy_(scale)
+        self.mask.copy_(mask)
+        if self.noise is not None:
+            self.noise.copy_(noise)
+        self.graph.replay()
+        self.host.copy_(self.out)  # waits for the replay
+        h = self.host.clone()
+        return h[:, :3], h[:, 3], h[:, 4:5], h[:, 5:7], h[:, 7:9]
+
+
 def set_lr(optimizer, lr: float) -> None:
     """rlpilot: in place when the lr is a tensor (--cuda-graph: the graph reads it)"""
     group = optimizer.param_groups[0]
@@ -698,6 +744,7 @@ def run_eval(
 
     t0 = time.time()
     if final:  # every tier: the scenarios eval_tiers shares play the same (each is a fresh race)
+        suite.close()  # rlpilot: its workers first (RAM: several runs at once, 2026-12-05); no later eval needs them
         full = evaluate.Suite(evaluate.load_suite(("validation", "train")), args.eval_workers)
         try:
             rows = full.run(policy)
@@ -715,6 +762,7 @@ def run_eval(
     metrics = evaluate.summarize(rows) | evaluate.summarize_laps(lap_rows, split_of) \
         | evaluate.summarize_drives(drive_rows, split_of)
     if final:
+        laps.close()  # rlpilot: as suite above
         full_laps = evaluate.GridLaps(laps.tracks, laps=2, cap=None)
         try:
             drive_rows = evaluate.drives(full_laps, policy, args.eval_drives, args.eval_jitter)
@@ -832,6 +880,14 @@ if __name__ == "__main__":
     next_done = torch.zeros(args.num_envs)
     colored = ColoredNoise(args.num_envs, args.noise_beta, args.noise_dims, args.seed) if args.noise_beta > 0 \
         else None  # rlpilot: off = probs.sample(), as CleanRL
+    rollout_policy = None  # rlpilot: --rollout-device
+    if args.rollout_device == "cuda":
+        if device.type != "cuda":
+            raise ValueError("--rollout-device cuda needs the update on CUDA too (--update-device cuda or auto)")
+        rollout_policy = GraphedPolicy(learner, args.num_envs, envs.single_observation_space.shape[0], device,
+                                       noise=colored is not None)
+    elif args.rollout_device != "cpu":
+        raise ValueError(f"--rollout-device: cpu or cuda, not {args.rollout_device!r}")
     torch.set_num_threads(args.rollout_threads)  # rlpilot
     next_eval, best = args.eval_every, -1.0  # rlpilot
     backwards = deque(maxlen=200)  # rlpilot: did crashed starts facing backwards escape (not fail), the last 200
@@ -892,12 +948,17 @@ if __name__ == "__main__":
                 steer_scales[step] = steer_noise_scale(norm, next_obs, args, speed)  # rlpilot
                 shift_masks[step] = shift_mask(norm, next_obs, speed)  # rlpilot
                 noise = None if colored is None else torch.as_tensor(colored.draw(), dtype=torch.float32)  # rlpilot
-                action, logprob, _, value = agent.get_action_and_value(next_obs, steer_scale=steer_scales[step],
-                                                                       shift_mask=shift_masks[step], noise=noise,
-                                                                       entropy=False)  # rlpilot: unused here
+                if rollout_policy is not None:  # rlpilot: --rollout-device cuda, a graph replay
+                    action, logprob, value, std, mean = rollout_policy(next_obs, steer_scales[step], shift_masks[step],
+                                                                       noise)
+                else:
+                    action, logprob, _, value = agent.get_action_and_value(next_obs, steer_scale=steer_scales[step],
+                                                                           shift_mask=shift_masks[step], noise=noise,
+                                                                           entropy=False)  # rlpilot: unused here
+                    std, mean = agent.last_std, agent.last_mean
                 values[step] = value.flatten()
-                stds[step], speeds[step] = agent.last_std, speed  # rlpilot
-                means[step] = agent.last_mean  # rlpilot
+                stds[step], speeds[step] = std, speed  # rlpilot
+                means[step] = mean  # rlpilot
             actions[step] = action
             logprobs[step] = logprob
 
@@ -1113,6 +1174,8 @@ if __name__ == "__main__":
             global_step >= next_eval or iteration == args.num_iterations
         ):  # rlpilot: evaluate and checkpoint
             t_eval = clock()  # rlpilot
+            if iteration == args.num_iterations:  # rlpilot: the training workers are done: free them before the
+                envs.close()  # final eval starts its own (3 runs at once ran out of RAM there, 2026-12-05)
             bar.set_description("eval")  # rlpilot
             best = run_eval(
                 agent, norm, args, global_step, run_dir, best, suite, laps,  # rlpilot: on the CPU already

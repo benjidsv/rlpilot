@@ -16,10 +16,11 @@ depend on train.py's defaults.
 On a terminal, each run's header is followed by train.py's progress bar (live for the current run, kept with its final
 numbers for the finished ones); the log gets the whole output. The sweep's end time comes from the runs it timed.
 
---parallel N runs N trainings at once (in the same seed-major order: a slot that frees takes the next run). One run
+--parallel N runs N trainings at once (in the same seed-major order: a slot that frees takes the next run; runs start
+one at a time, each once the previous one's workers are up). One run
 leaves most of the machine idle (the rollout is a serial loop: the policy, then the sim, then Python; the update leaves
 the workers asleep): on the desktop (8 cores / 16 threads, training only, no spinning waits), one run does ~20k
-steps/s, 3 at once 48k in all, 4 54k, 6 62k (2026-12-05). Results don't depend on it: each run steps its workers in
+steps/s, 3 at once 58k in all (2026-12-05, CUDA-graph update; 48k before it). Results don't depend on it: each run steps its workers in
 lockstep and the engine is deterministic. Each run needs ~4-5 GB of RAM (its 48 training workers, the eval's ~90 kept
 up, ~25 MB each, and the trainer itself), so mind the RAM before going past 3-4.
 With --parallel, the terminal shows one live line per running run.
@@ -754,6 +755,10 @@ class Job:
             if bars:
                 self.bar = bars[-1]
 
+    def up(self) -> bool:
+        """Past its startup (training and eval workers launched), finished, or starting for over 5 min"""
+        return self.bar != "starting" or self.p.poll() is not None or time.time() - self.t0 > 300
+
     def finish(self) -> int:
         code = self.p.wait()
         self.reader.join()
@@ -792,7 +797,9 @@ def run_parallel(todo: list[tuple[str, int]], parallel: int, steps: int, out: Pa
 
     try:
         while queue or jobs:
-            while queue and len(jobs) < parallel:
+            # one launch at a time: the next waits until the running ones show their progress bar (workers up). 3
+            # runs starting together on the Mac (144 workers at once) missed the workers' startup limit (2026-12-05)
+            while queue and len(jobs) < parallel and all(j.up() for j in jobs):
                 v, s = queue.pop(0)
                 name = v if steps == STEPS else f"{prefix(steps)}-{v}"
                 estimate = sum(timed) / len(timed) if timed else per_run  # minutes per run, side by side

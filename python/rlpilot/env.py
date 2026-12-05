@@ -14,7 +14,7 @@
   until `driving` is true again, the env's returned observation, reward and action are meaningless.
 - No busy-waiting by default (spin_us = client_spin_us = 0: everyone sleeps on a futex). Desktop, 2026-12-05: one run
   goes as fast as with the old 50 / 1000 us spins, and 3 runs at once do 48k steps/s in all instead of 39k (the
-  spinning workers took cores from the others). Not measured on macOS yet (os_sync_wait_on_address).
+  spinning workers took cores from the others). macOS (os_sync_wait_on_address): the old spins are no faster.
 """
 
 from __future__ import annotations

@@ -123,10 +123,12 @@ class Client:
     """Shared-memory block + one rlpilot-worker process per race in `races` (one car each).
 
     spin_us: how long a worker busy-waits for its next command before it sleeps (on a futex); client_spin_us: how long
-    the client busy-waits for each answer. A spin only pays when the wait is shorter than it."""
+    the client busy-waits for each answer. A spin only pays when the wait is shorter than it. timeout_ms: for an
+    answer; startup_timeout_ms: for every worker to be up (a busy machine starting several runs' workers at once is slow:
+    3 runs on the Mac missed 30 s, 2026-12-05)."""
 
     def __init__(self, races: list[str], frame_skip: int = 2, spin_us: int = 50, run_dir: str | Path | None = None,
-                 timeout_ms: int = 30000, client_spin_us: int = 1000):
+                 timeout_ms: int = 30000, client_spin_us: int = 1000, startup_timeout_ms: int = 120000):
         n = len(races)
         if not 0 < n <= MAX_WORKERS:
             raise ValueError(f"{n} workers: rlp_exchange supports 1 to {MAX_WORKERS}")
@@ -157,7 +159,7 @@ class Client:
         self._finalizer = weakref.finalize(self, Client._cleanup, self.lib, ptr, self.name, self.procs)
         self.procs += [self._spawn(i) for i in range(n)]
         self.resets_since_spawn = np.zeros(n, np.int64)
-        rc = self.lib.rlp_wait_ready(ptr, timeout_ms, C.byref(self._bad))
+        rc = self.lib.rlp_wait_ready(ptr, startup_timeout_ms, C.byref(self._bad))
         if rc:
             self._raise(rc, "startup")
 
