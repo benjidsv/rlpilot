@@ -90,6 +90,9 @@ class Args:
     anneal_timesteps: int = 0
     """steps over which the learning rate anneals to 0 (0 = total-timesteps). Set it to a longer run's length to stop
     early on that run's schedule: a 3M test with 10M here follows a 10M run's first 3M exactly"""
+    lr_decay_start: int = 0
+    """stable-decay schedule: the learning rate stays at its value until this step, then anneals linearly to 0 at
+    anneal-timesteps. 0 = linear from the start (CleanRL's). Old runs: decay over the whole run vs only its end"""
     activation: str = "tanh"
     """activation of the hidden layers: tanh (CleanRL) or relu"""
     first_gain: float = float(np.sqrt(2))
@@ -209,6 +212,19 @@ class Args:
     crashed_share: float = 0.0
     """share of training starts that are crashed (nearly stopped, facing any way), taken from nominal. 0 = the
     default 0.08 (starts.TRAIN_SHARES)"""
+    mistake_share: float = 0.0
+    """share of the training starts placed shortly before a place where the policy lost control lately on that
+    track (env.py; 2026-12-03, Sophy's mistake learning done with launches). 0 = off"""
+    mistake_back: tuple[float, float] = (50.0, 400.0)
+    """m before the remembered spot a mistake start is placed (uniform between the two)"""
+    mistake_memory: int = 32
+    """onsets remembered per track (the latest): ~10 min of training per track at 48 workers"""
+    mistake_scrape_weight: float = 1.0
+    """weight of a remembered wall contact (a scrape) when a mistake start picks its spot; spins and offs weigh 1.
+    1 = all alike (2026-12-03). 2026-12-05: 0.25 with memory 128 (user: a scrape is worth half or less)"""
+    mistake_fade: float = 0.0
+    """step from which the mistake share fades linearly to 0 at the last step (0 = never): the end of the run then
+    drives the normal starts again, to win back the pace mistake starts cost (2026-12-05)"""
     wall_cost: float = 0.0
     """reward lost per step of wall damage, at 40 m/s: scales with the speed squared (Fuchs et al. 2021: -c |v|^2 in
     wall contact; without it their car grinded along the walls, a fixed cost made it freeze). 1 = 10 m of progress
@@ -221,10 +237,12 @@ class Args:
     """tiers of the suite played during the run (the last eval plays all). Over 225 checkpoints of the sweeps, mild
     tracked nominal at 0.97-0.98, perturbed and disturbed at 0.82-0.92; crashed is the one that differs (0.1)"""
     eval_drives: int = evaluate.DRIVES
-    """grid drives per track at each eval: the first plain (the old single lap, 3_eval/<split>/lap/*), the others with
-    eval_jitter on the actions; all of them give the headline 3_eval/<split>/drives/* (evaluate.summarize_drives)"""
+    """drives per track at each eval: the first from the grid (the old single lap, 3_eval/<split>/lap/*), drive d a
+    flying start d/eval_drives of the lap in (evaluate.drives); all of them give the headline 3_eval/<split>/drives/*
+    (evaluate.summarize_drives: clean/finish rates, losses_100km, spots)"""
     eval_jitter: float = evaluate.JITTER
-    """action noise of the jittered drives (1e-5 to 0.1 gave the same rates: it only breaks the coin flips)"""
+    """action noise of drives 1.. (0 = off; 1e-5 on repeated grid drives changed 6.5% of results: it only breaks
+    the coin flips)"""
     eval_workers: int = 48
     """workers of the eval env (results don't depend on it; 48 is the fastest on the Mac's 8 cores)"""
     rollout_threads: int = 1
@@ -298,6 +316,9 @@ def make_env(
         weave_cost=args.weave_cost,  # rlpilot
         stuck_cost=args.stuck_cost,  # rlpilot
         crashed_share=args.crashed_share,  # rlpilot
+        mistake_share=args.mistake_share,  # rlpilot
+        mistake_back=tuple(args.mistake_back),  # rlpilot
+        mistake_memory=args.mistake_memory, mistake_scrape_weight=args.mistake_scrape_weight,  # rlpilot
         idle_cost=args.idle_cost,  # rlpilot
         wrong_way_cost=args.wrong_way_cost,  # rlpilot
         heading_potential=args.heading_potential,  # rlpilot
@@ -677,6 +698,10 @@ if __name__ == "__main__":
             frac = 1.0 - (iteration - 1.0) / (
                 (args.anneal_timesteps or args.total_timesteps) // args.batch_size
             )  # rlpilot: was / args.num_iterations
+            if args.lr_decay_start > 0:  # rlpilot: --lr-decay-start, flat then linear to 0
+                horizon = args.anneal_timesteps or args.total_timesteps
+                done_steps = (iteration - 1) * args.batch_size
+                frac = min(1.0, max(0.0, (horizon - done_steps) / max(horizon - args.lr_decay_start, 1)))
             lrnow = frac * args.learning_rate
             optimizer.param_groups[0]["lr"] = lrnow
         if args.lost_control_ramp[1] > 0:  # rlpilot: --lost-control-ramp, like width_fade
@@ -689,6 +714,10 @@ if __name__ == "__main__":
         if args.line_fade > 0:  # rlpilot: --line-fade, the same way
             norm.env.reward.line_bonus = args.line_bonus * max(0.0, 1.0 - (iteration - 1) * args.batch_size
                                                                / args.line_fade)
+        if args.mistake_share > 0 and args.mistake_fade > 0:  # rlpilot: --mistake-fade
+            done_steps = (iteration - 1) * args.batch_size
+            left = (args.total_timesteps - done_steps) / max(args.total_timesteps - args.mistake_fade, 1)
+            envs.unwrapped.mistake_share = args.mistake_share * min(1.0, max(0.0, left))
 
         ended = []  # rlpilot: statistics of the episodes that ended during this rollout
         logs = {}  # rlpilot: this iteration's metrics, one wandb.log at its end
@@ -759,6 +788,11 @@ if __name__ == "__main__":
                 "damage",
             ):
                 logs[f"4_driving/{k}"] = np.mean([x[k] for x in ended])
+            racing = envs.unwrapped
+            if args.mistake_share > 0 and racing.random_starts:  # rlpilot: starts actually moved to a spot
+                logs["4_driving/spot_start_share"] = racing.spot_starts / racing.random_starts
+                logs["4_driving/mistake_share"] = racing.mistake_share
+                racing.spot_starts = racing.random_starts = 0
             for code, name in enumerate(ENDS):
                 logs[f"4_driving/end/{name}"] = np.mean([x["end"] == code for x in ended])
             backwards += [x["end"] not in FAILED for x in ended  # rlpilot: crashed starts facing backwards
@@ -827,8 +861,10 @@ if __name__ == "__main__":
         b_inds = np.arange(args.batch_size)
         clipfracs = []
         grad_norms = []  # rlpilot: before clipping, one per minibatch
+        epoch_kls = []  # rlpilot: per epoch, the mean approx_kl of its minibatches (each measured before its own step)
         for epoch in range(args.update_epochs):
             np.random.shuffle(b_inds)
+            epoch_kls.append([])
             for start in range(0, args.batch_size, args.minibatch_size):
                 end = start + args.minibatch_size
                 mb_inds = b_inds[start:end]
@@ -844,6 +880,7 @@ if __name__ == "__main__":
                     # calculate approx_kl http://joschu.net/blog/kl-approx.html
                     old_approx_kl = (-logratio).mean()
                     approx_kl = ((ratio - 1) - logratio).mean()
+                    epoch_kls[-1].append(approx_kl.item())  # rlpilot
                     clipfracs += [
                         ((ratio - 1.0).abs() > args.clip_coef).float().mean().item()
                     ]
@@ -901,6 +938,14 @@ if __name__ == "__main__":
         logs["2_ppo/policy_loss"] = pg_loss.item()
         logs["2_ppo/entropy"] = entropy_loss.item()
         logs["2_ppo/approx_kl"] = approx_kl.item()
+        # rlpilot: approx_kl above is one minibatch of the last epoch run, before its own step. These read the update
+        # as a whole: kl_start = the first minibatch before any step (rollout vs update policy: should be ~0),
+        # kl_first_epoch / kl_last_epoch = the mean over an epoch's minibatches, epochs_done (< update_epochs if
+        # --target-kl stopped it)
+        logs["2_ppo/kl_start"] = epoch_kls[0][0]
+        logs["2_ppo/kl_first_epoch"] = float(np.mean(epoch_kls[0]))
+        logs["2_ppo/kl_last_epoch"] = float(np.mean(epoch_kls[-1]))
+        logs["2_ppo/epochs_done"] = len(epoch_kls)
         logs["2_ppo/clipfrac"] = np.mean(clipfracs)
         logs["2_ppo/grad_norm"] = np.mean(grad_norms)  # rlpilot: before clipping
         logs["2_ppo/grad_clipped"] = np.mean(np.array(grad_norms) > args.max_grad_norm)  # rlpilot: share clipped
