@@ -58,6 +58,7 @@ BASE = {
     "idle-cost": 0.0,
     "wrong-way-cost": 0.0,
     "crashed-share": 0.0,
+    "mistake-share": 0.0,
     "std-max": 0.0,
     "noise-beta": 0.0,
     "noise-dims": ("pedal",),
@@ -449,6 +450,93 @@ VARIANTS = {
         "crashed-share": 0.25,
         "anneal-timesteps": 30_000_000,
     },
+    # 2026-11-29: the lowest crashed share that still recovers (net = no extra share 0.14 back ok, crash25 0.74)
+    "auto-both-pressure-gate05-cap05-idle05-headbest5-net-crash15": {
+        "learned-std": True,
+        "gearbox": "auto",
+        "noise-beta": 0.5,
+        "noise-dims": ("steer", "pedal"),
+        "pedal-std-floor": 0.2,
+        "steer-std-floor": 0.1,
+        "wall-cost": 1.0,
+        "offroad-cost": 0.01,
+        "steer-noise-straight": 0.05,
+        "std-max": 0.5,
+        "idle-cost": 0.5,
+        "heading-best": 5.0,
+        "lost-control-cost": 5.0,
+        "lost-control-causes": ("backwards",),
+        "crashed-share": 0.15,
+        "anneal-timesteps": 30_000_000,
+    },
+    # 2026-11-29 desktop night: net crash25 on the 100M schedule, against the idle05-long baseline (pi-baseline-100m)
+    "auto-both-pressure-gate05-cap05-idle05-headbest5-net-crash25-long": {
+        "learned-std": True,
+        "gearbox": "auto",
+        "noise-beta": 0.5,
+        "noise-dims": ("steer", "pedal"),
+        "pedal-std-floor": 0.2,
+        "steer-std-floor": 0.1,
+        "wall-cost": 1.0,
+        "offroad-cost": 0.01,
+        "steer-noise-straight": 0.05,
+        "std-max": 0.5,
+        "idle-cost": 0.5,
+        "heading-best": 5.0,
+        "lost-control-cost": 5.0,
+        "lost-control-causes": ("backwards",),
+        "crashed-share": 0.25,
+        "anneal-timesteps": 100_000_000,
+    },
+    # 2026-11-29 LR schedule pair, 20M: linear over the run (CleanRL) vs flat then linear over the last 20%
+    "auto-both-pressure-gate05-cap05-idle05-lin20": {
+        "learned-std": True,
+        "gearbox": "auto",
+        "noise-beta": 0.5,
+        "noise-dims": ("steer", "pedal"),
+        "pedal-std-floor": 0.2,
+        "steer-std-floor": 0.1,
+        "wall-cost": 1.0,
+        "offroad-cost": 0.01,
+        "steer-noise-straight": 0.05,
+        "std-max": 0.5,
+        "idle-cost": 0.5,
+        "anneal-timesteps": 20_000_000,
+    },
+    # 2026-12-01: net crash25 finished at 20M, against lin20: does its ~1.5% pace cost (10M, LR at 0.67) close?
+    "auto-both-pressure-gate05-cap05-idle05-headbest5-net-crash25-lin20": {
+        "learned-std": True,
+        "gearbox": "auto",
+        "noise-beta": 0.5,
+        "noise-dims": ("steer", "pedal"),
+        "pedal-std-floor": 0.2,
+        "steer-std-floor": 0.1,
+        "wall-cost": 1.0,
+        "offroad-cost": 0.01,
+        "steer-noise-straight": 0.05,
+        "std-max": 0.5,
+        "idle-cost": 0.5,
+        "heading-best": 5.0,
+        "lost-control-cost": 5.0,
+        "lost-control-causes": ("backwards",),
+        "crashed-share": 0.25,
+        "anneal-timesteps": 20_000_000,
+    },
+    "auto-both-pressure-gate05-cap05-idle05-sd20": {
+        "learned-std": True,
+        "gearbox": "auto",
+        "noise-beta": 0.5,
+        "noise-dims": ("steer", "pedal"),
+        "pedal-std-floor": 0.2,
+        "steer-std-floor": 0.1,
+        "wall-cost": 1.0,
+        "offroad-cost": 0.01,
+        "steer-noise-straight": 0.05,
+        "std-max": 0.5,
+        "idle-cost": 0.5,
+        "anneal-timesteps": 20_000_000,
+        "lr-decay-start": 16_000_000,
+    },
     # 2026-11-29: practice alone: the control with crashed starts 25%
     "auto-both-pressure-gate05-cap05-idle05-crash25": {
         "learned-std": True,
@@ -511,6 +599,39 @@ VARIANTS = {
         "noise-dims": ("pedal",),
         "wall-cost": 1.0,
     },
+}
+
+# 2026-12-03 optimizer round (docs/training-notes.md): b20 = net crash25 lin20, the new baseline. With the flat LR, PPO's
+# approx_kl per update sat at 0.2-0.6 (clipfrac ~0.33; the usual is ~0.01-0.02) and the decay is what brought it down:
+# do smaller updates from the start reach the decayed pace earlier, and keep rare skills (backwards escapes)?
+B20 = "auto-both-pressure-gate05-cap05-idle05-headbest5-net-crash25-lin20"
+VARIANTS |= {
+    "b20-lr1e4": VARIANTS[B20] | {"learning-rate": 1e-4},  # 3x smaller steps, same linear decay
+    "b20-ep4": VARIANTS[B20] | {"update-epochs": 4},  # fewer passes over each batch (was 10)
+    "b20-kl02": VARIANTS[B20] | {"target-kl": 0.02},  # CleanRL's early stop: an update's epochs end past 0.02
+    # mistake starts: 30% of the random starts 50-400 m before one of the last 32 losses of control on the track
+    "b20-mistake03": VARIANTS[B20] | {"mistake-share": 0.3},
+    # colored noise closer to white: only 0.5 and 1 were tried (0.5 kept); 0 = white (CleanRL), 1 = pink
+    "b20-beta025": VARIANTS[B20] | {"noise-beta": 0.25},
+}
+
+# 2026-12-04: e4 = b20-ep4, the new baseline (2 seeds: as fast as b20, fewer losses on validation, 30% cheaper)
+E4 = "b20-ep4"
+VARIANTS |= {
+    "e4-h512": VARIANTS[E4] | {"hidden": 512},  # bigger MLP: 2 x 512 (was 2 x 256), actor and critic
+    "e4-height": VARIANTS[E4] | {"obs-height": "centre"},  # the road's height at the 21 centre points (built 2026-11-24)
+    # mistake starts on e4, 2 doses: b20-mistake03 (3 seeds) had fewer train losses than b20 / ep4 on every seed, at the
+    # same pace; a dose-response on the cheaper base tells if it's real
+    "e4-mistake03": VARIANTS[E4] | {"mistake-share": 0.3},
+    "e4-mistake05": VARIANTS[E4] | {"mistake-share": 0.5},
+}
+# 2026-12-05: e4-mistake03 = the new baseline (user: ~2% pace for 25% fewer incidents is acceptable). Win the pace back:
+M3 = "e4-mistake03"
+VARIANTS |= {
+    "m3-fade10": VARIANTS[M3] | {"mistake-fade": 10_000_000},  # q 0.3 -> 0 over 10-20M: the end drives normal starts
+    # spot picking: remember 128 (was 32), a scrape weighs 0.25 vs 1 for a spin / an off (uniform over entries already
+    # weighs a corner by how often it fails; this weighs by how badly)
+    "m3-sev": VARIANTS[M3] | {"mistake-memory": 128, "mistake-scrape-weight": 0.25},
 }
 
 
