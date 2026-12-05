@@ -29,17 +29,38 @@ on the CPU). What's left is mostly the sim (the 48 workers' wake-ups and resets)
 | vectorized eval drives | the drives' per-env Python loop in numpy | any | drives 17.5 -> 15.7 s | identical rows |
 | workers freed before the final eval | training and regular eval workers closed first | any | peak RAM per run ~220 -> 86 workers | identical |
 | `--rollout-device cuda` | the rollout's policy call as one CUDA graph | CUDA | 1 run 22.1k -> 24.9k; 3 runs 58.5k -> 54k (they queue for the GPU) | same distribution, GPU random stream |
+| `--rollout-device auto` (default) | cuda when the update runs on CUDA, else cpu; the evals' policy as CUDA graphs too (one per batch size) | CUDA | see below | GPU random stream; evals repeat exactly on the GPU, differ at the coin-flip level from a CPU eval of the same checkpoint |
 | `--eval-every 0`, `5_perf/*`, `time:` line | benchmarks without evals; where each run's time went | any | tooling | - |
 | `scripts/bench_speed.sh` | short m3 runs per configuration, steps/s | any | tooling | - |
 
 ## Settings to use
 
-- **Desktop, several seeds:** defaults (CPU rollout, CUDA-graph update), `--parallel 3` (RAM: ~5.3 GB a run; 4 runs
-  need the 26 GB WSL limit). 3 seeds of m3 reached 20M with their 9 evals in 23.6 min (~27 min with the final evals,
-  estimated; ~105 min before).
-- **Desktop, one run or a heavy / recurrent policy:** `--rollout-device cuda`.
-- **Mac:** defaults, `--parallel 2` (16 GB: 3 runs would fill it). Not worth it there: `--update-compile` (12.7k ->
-  10.5k), `--update-threads 8` (12.9k), `--update-device mps` (12.3k).
+- **Desktop:** defaults (since 2026-12-05 evening: rollout and evals on CUDA, CUDA-graph update), `--parallel 3` for
+  several seeds (RAM: ~5.3 GB a run; 4 runs need the 26 GB WSL limit). The one place the CPU rollout is faster: the
+  MLP with 3 runs at once (61.2k vs 57.4k steps/s, ~2 min more on a 6-seed 20M sweep); `--rollout-device cpu` gets it
+  back, but its runs don't pair seed by seed with CUDA ones (another random stream).
+- **Mac:** defaults (`auto` = CPU there: nothing changes), `--parallel 2` (16 GB: 3 runs would fill it). Not worth it
+  there: `--update-compile` (12.7k -> 10.5k), `--update-threads 8` (12.9k), `--update-device mps` (12.3k).
+
+## Conv encoder (`--encoder conv`), desktop, 2026-12-05
+
+Training steps/s (scripts/bench_speed.sh, m3 settings, no evals; 3 at once = 3 copies 10 s apart, 2.5M steps each, the
+sum):
+
+| model | 1 run, CPU rollout | 1 run, CUDA rollout | 3 at once, CPU | 3 at once, CUDA |
+|---|---|---|---|---|
+| MLP | 21.6k | **24.6k** | **61.2k** | 57.4k |
+| conv, 21 points | 15.0k | **22.8k** | 42.3k | **51.2k** |
+| conv, 65 points (`--lookahead-step 5`) | 10.1k | **20.3k** | 28.2k | **42.2k** |
+
+Per call (bare network): the rollout's policy for 48 envs on the CPU 372 µs (MLP), 1226 (conv 21), 2348 (conv 65); as
+a CUDA graph ~220-280 µs for all three. Update minibatch [1536] as a CUDA graph 0.45 / 1.17 / 2.42 ms (14 / 37 / 77 ms
+an update). `Conv1dMM` vs torch's `nn.Conv1d` here: torch's is 10-20% faster on the CPU rollout, Conv1dMM 30% faster
+in the CUDA-graph update (1.17 vs 1.67 ms), equal in the CUDA-graph rollout: kept everywhere.
+
+Evals (one regular eval of the same 600k checkpoint, policy on the CPU vs as CUDA graphs): conv 65 points 116.5 ->
+56.6 s (policy 65.6 -> 11.2 s), MLP 29.3 -> ~26 s. Eagerly on CUDA (no graph) the policy is no faster than the CPU
+(MLP 169 -> 256 µs a call, conv 21 points 550 -> 554).
 
 ## Heavier and recurrent policies (desktop, per rollout step for 48 envs, µs; update in ms)
 

@@ -268,22 +268,25 @@ class Args:
     update_threads: int = 4
     """torch threads during the PPO update (on the CPU)"""
     update_device: str = "auto"
-    """where the PPO update runs: auto (cuda if available and --cuda, else cpu), cpu, cuda or mps. Rollouts and
-    evaluations always run on the CPU: at 48 rows a step, a GPU's launches and copies cost more than the maths
-    (desktop, 2026-12-05: 1.6 ms per rollout step on CUDA vs 0.6 on the CPU; the update's 32 minibatches of 1536 rows
+    """where the PPO update runs: auto (cuda if available and --cuda, else cpu), cpu, cuda or mps. The rollout and the
+    evals follow --rollout-device (eagerly at 48 rows a step, a GPU's launches and copies cost more than the maths:
+    desktop, 2026-12-05, 1.6 ms per rollout step on CUDA vs 0.6 on the CPU; the update's 32 minibatches of 1536 rows
     2x faster on CUDA)"""
     cuda_graph: bool = True
     """with a CUDA update device: each minibatch's step (forward, losses, backward, clipping, Adam) is captured once as
     a CUDA graph and replayed, instead of launching its ~300 small kernels one by one from Python (desktop,
     2026-12-05: 88 -> 19 ms per update). Adam runs foreach + capturable instead of fused: the floats round a little
     differently, the same algorithm"""
-    rollout_device: str = "cpu"
-    """where the rollout's policy runs: cpu, or cuda (needs a CUDA update device: the rollout reads the learner's
-    weights in place). On CUDA the whole policy call (forward, sampling) is one captured CUDA graph, replayed each
-    step: without it, its ~50 kernel launches make CUDA slower than the CPU (desktop, 2026-12-05, 48 envs: 1.6 ms a
-    step eager, 0.37 on the CPU, 0.16 as a graph; heavier or recurrent policies gain far more): one run 22.1k -> 24.9k
-    steps/s. Not with several runs at once: they queue for the GPU (3 runs: 58.5k in all on the CPU, 54k on CUDA). The
-    shift and Gaussian draws then come from the GPU's generator: the same distribution, another random stream"""
+    rollout_device: str = "auto"
+    """where the rollout's and the evals' policy runs: auto (cuda when the update runs on CUDA, else cpu: the Mac stays
+    on the CPU), cpu, or cuda (needs a CUDA update device: the policy reads the learner's weights in place). On CUDA
+    the rollout's whole policy call (forward, sampling) is one captured CUDA graph, replayed each step, and so is the
+    evals' (one graph per batch size, GraphedEval): without graphs, the ~50 kernel launches make CUDA slower than the
+    CPU (desktop, 2026-12-05, 48 envs: 1.6 ms a step eager, 0.37 on the CPU, 0.16 as a graph). Desktop, training
+    steps/s (2026-12-05): MLP 1 run 21.6k -> 24.6k, 3 runs at once 61.2k -> 57.4k in all (they queue for the GPU: +2
+    min on a 6-seed 20M sweep); --encoder conv 3 runs 42.3k -> 51.2k, with --lookahead-step 5 28.2k -> 42.2k. The
+    shift and Gaussian draws then come from the GPU's generator: the same distribution, another random stream (runs
+    on cpu and cuda don't pair seed by seed)"""
     update_compile: bool = False
     """torch.compile the minibatch's losses (not with --cuda-graph). CPU, desktop: 291 -> 227 ms per update at 4
     threads, 226 -> 192 at 8; ~10 s of compiling at the start. Slower on the Mac (8 cores, 2026-12-05: 12.7k -> 10.5k
@@ -778,6 +781,40 @@ class GraphedPolicy:
         return h[:, :3], h[:, 3], h[:, 4:5], h[:, 5:7], h[:, 7:9]
 
 
+class GraphedEval:
+    """rlpilot: the evals' policy (act_deterministic) on CUDA when the rollout runs there: one CUDA graph per batch size
+    (the suite's workers, the grid drives' tracks), captured at its first call and replayed after. It reads `net`'s
+    parameters in place (the learner: the weights the CPU agent gets after each update). Called with the normalized
+    observations (CPU), returns the actions as numpy. The same checkpoint gives the same actions on the same GPU; a CPU
+    eval of it (eval.py) rounds a little differently. Desktop, 2026-12-05, one regular eval of an untrained policy:
+    eagerly on CUDA no faster than the CPU (MLP 169 -> 256 µs a call, conv 550 -> 554)."""
+
+    def __init__(self, net, device):
+        self.net, self.device, self.graphs = net, device, {}
+
+    def _capture(self, n: int, dim: int):
+        x = torch.zeros(n, dim, device=self.device)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(side):
+            for _ in range(3):  # warm-up outside the graph
+                self.net.act_deterministic(x)
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph):
+            out = self.net.act_deterministic(x)
+        return x, graph, out, torch.empty(out.shape, pin_memory=True)
+
+    def __call__(self, x):
+        if x.shape[0] not in self.graphs:
+            self.graphs[x.shape[0]] = self._capture(x.shape[0], x.shape[1])
+        buf, graph, out, host = self.graphs[x.shape[0]]
+        buf.copy_(x)
+        graph.replay()
+        host.copy_(out)  # waits for the replay
+        return host.numpy().copy()
+
+
 def set_lr(optimizer, lr: float) -> None:
     """rlpilot: in place when the lr is a tensor (--cuda-graph: the graph reads it)"""
     group = optimizer.param_groups[0]
@@ -792,15 +829,18 @@ def set_lr(optimizer, lr: float) -> None:
 
 
 def run_eval(
-    agent, norm, args, step, run_dir, best, suite, laps, final
+    agent, norm, args, step, run_dir, best, suite, laps, final, graphed=None
 ):  # rlpilot: the scenario suite and grid laps, validation + train (final: the whole suite and 2 full laps too)
     torch.set_num_threads(
         1
     )  # a fixed thread count: the same checkpoint must always give the same actions
 
     def policy(o):
+        x = torch.as_tensor(norm.normalize(o))
+        if graphed is not None:  # rlpilot: --rollout-device cuda, GraphedEval
+            return graphed(x)
         with torch.no_grad():
-            return agent.act_deterministic(torch.as_tensor(norm.normalize(o))).numpy()
+            return agent.act_deterministic(x).numpy()
 
     t0 = time.time()
     if final:  # every tier: the scenarios eval_tiers shares play the same (each is a fresh race)
@@ -870,6 +910,10 @@ if __name__ == "__main__":
     args.batch_size = int(args.num_envs * args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_iterations = args.total_timesteps // args.batch_size
+    if args.rollout_device == "auto":  # rlpilot: recorded as resolved (on CUDA the draws come from another stream)
+        cuda_update = args.update_device == "cuda" or (
+            args.update_device == "auto" and torch.cuda.is_available() and args.cuda)
+        args.rollout_device = "cuda" if cuda_update else "cpu"
     run_name = f"{args.exp_name}__{args.seed}__{int(time.time())}"  # rlpilot: no env_id
     run_dir = Path("runs") / run_name  # rlpilot
     (run_dir / "checkpoints").mkdir(parents=True)  # rlpilot
@@ -892,8 +936,9 @@ if __name__ == "__main__":
     torch.manual_seed(args.seed)
     torch.backends.cudnn.deterministic = args.torch_deterministic
 
-    # rlpilot: two devices. The rollout (and the evals) run `agent` on the CPU; the update trains `learner` on the
-    # update device (the same module when that is the CPU), copied back into `agent` after each update.
+    # rlpilot: two devices. The update trains `learner` on the update device (the same module when that is the CPU),
+    # copied back into `agent` (CPU) after each update. The rollout and the evals run `agent` on the CPU, or with
+    # --rollout-device cuda (auto on a CUDA machine) `learner` itself, as CUDA graphs (GraphedPolicy, GraphedEval).
     if args.update_device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
     else:
@@ -941,14 +986,15 @@ if __name__ == "__main__":
     next_done = torch.zeros(args.num_envs)
     colored = ColoredNoise(args.num_envs, args.noise_beta, args.noise_dims, args.seed) if args.noise_beta > 0 \
         else None  # rlpilot: off = probs.sample(), as CleanRL
-    rollout_policy = None  # rlpilot: --rollout-device
+    rollout_policy = eval_policy = None  # rlpilot: --rollout-device
     if args.rollout_device == "cuda":
         if device.type != "cuda":
             raise ValueError("--rollout-device cuda needs the update on CUDA too (--update-device cuda or auto)")
         rollout_policy = GraphedPolicy(learner, args.num_envs, envs.single_observation_space.shape[0], device,
                                        noise=colored is not None)
+        eval_policy = GraphedEval(learner, device)
     elif args.rollout_device != "cpu":
-        raise ValueError(f"--rollout-device: cpu or cuda, not {args.rollout_device!r}")
+        raise ValueError(f"--rollout-device: auto, cpu or cuda, not {args.rollout_device!r}")
     torch.set_num_threads(args.rollout_threads)  # rlpilot
     next_eval, best = args.eval_every, -1.0  # rlpilot
     backwards = deque(maxlen=200)  # rlpilot: did crashed starts facing backwards escape (not fail), the last 200
@@ -1239,8 +1285,8 @@ if __name__ == "__main__":
                 envs.close()  # final eval starts its own (3 runs at once ran out of RAM there, 2026-12-05)
             bar.set_description("eval")  # rlpilot
             best = run_eval(
-                agent, norm, args, global_step, run_dir, best, suite, laps,  # rlpilot: on the CPU already
-                final=iteration == args.num_iterations,
+                agent, norm, args, global_step, run_dir, best, suite, laps,  # rlpilot: agent: CPU; graphed: CUDA
+                final=iteration == args.num_iterations, graphed=eval_policy,
             )
             bar.set_description("train")
             next_eval += args.eval_every
