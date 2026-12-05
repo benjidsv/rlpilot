@@ -12,6 +12,9 @@
   reset is sent without waiting for the answer (a race restart takes ~8 ms, several steps of the others), and its
   kick steps run in the others' exchanges. Otherwise every reset holds up every worker. Not gymnasium's autoreset:
   until `driving` is true again, the env's returned observation, reward and action are meaningless.
+- No busy-waiting by default (spin_us = client_spin_us = 0: everyone sleeps on a futex). Desktop, 2026-12-05: one run
+  goes as fast as with the old 50 / 1000 us spins, and 3 runs at once do 48k steps/s in all instead of 39k (the
+  spinning workers took cores from the others). Not measured on macOS yet (os_sync_wait_on_address).
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ class RacingEnv(VectorEnv):
     def __init__(self, tracks: list[str], episode_seconds: float = 30.0, max_distance: float | np.ndarray | None = None,
                  start_fn: Callable[[np.ndarray], Starts] | None = None,
                  retry_fn: Callable[[np.ndarray, int], Starts] | None = None, seed: int = 0, frame_skip: int = 2,
-                 spin_us: int = 50, recycle_resets: int = 2000, run_dir=None, overlap_starts: bool = False,
+                 spin_us: int = 0, recycle_resets: int = 2000, run_dir=None, overlap_starts: bool = False,
                  lost_cost: float = LOST_COST, best_only_progress: bool = False, terminal: float = TERMINAL,
                  lost_causes: tuple[str, ...] = LOST_CAUSES, progress_units: str = "metres", wall_cost: float = 0.0,
                  offroad_cost: float = 0.0, width_bonus: float = 0.0, line_bonus: float = 0.0,
@@ -52,7 +55,7 @@ class RacingEnv(VectorEnv):
                  idle_cost: float = 0.0, wrong_way_cost: float = 0.0, heading_potential: float = 0.0,
                  heading_pure: bool = True, heading_best: float = 0.0, gamma: float = 0.995,
                  mistake_share: float = 0.0, mistake_back: tuple[float, float] = (50.0, 400.0),
-                 mistake_memory: int = 32, mistake_scrape_weight: float = 1.0):
+                 mistake_memory: int = 32, mistake_scrape_weight: float = 1.0, client_spin_us: int = 0):
         """tracks: one per worker. start_fn(env indices) -> their next Starts (default: random training starts).
         retry_fn(env indices, attempt) -> replacements for starts whose first observation wasn't finite (default: new
         random starts, then the grid). max_distance: one for all envs, or an array [n] the caller may update
@@ -84,7 +87,7 @@ class RacingEnv(VectorEnv):
         self.observation_space = gym.vector.utils.batch_space(self.single_observation_space, n)
         self.action_space = gym.vector.utils.batch_space(self.single_action_space, n)
 
-        self.client = Client([race_for(t) for t in tracks], frame_skip, spin_us, run_dir)
+        self.client = Client([race_for(t) for t in tracks], frame_skip, spin_us, run_dir, client_spin_us=client_spin_us)
         self._raw = self.client.obs[:, 0]  # [n, OBS_DIM] view on shared memory
         self._act = self.client.act[:, 0]
         self._last_raw = np.zeros_like(self._raw)  # each env's last finite state

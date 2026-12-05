@@ -15,7 +15,7 @@
 enum { RLP_OK = 0, RLP_ERR_TIMEOUT = -1, RLP_ERR_WORKER = -2, RLP_ERR_SYS = -3 };
 
 RLP_API rlp_header *rlp_create(const char *name, uint32_t n_workers, uint32_t n_cars, uint32_t frame_skip,
-                               uint32_t spin_us)
+                               uint32_t spin_us, uint32_t client_spin_us)
 {
     if (!n_workers || !n_cars || n_cars > RLP_MAX_CARS || !frame_skip)
         return NULL;
@@ -43,6 +43,7 @@ RLP_API rlp_header *rlp_create(const char *name, uint32_t n_workers, uint32_t n_
     *h = layout;
     h->frame_skip = frame_skip;
     h->spin_us = spin_us;
+    h->client_spin_us = client_spin_us;
     return h;
 }
 
@@ -108,7 +109,7 @@ RLP_API int rlp_wait(rlp_header *h, const uint32_t *cmds, uint32_t timeout_ms, i
         uint64_t deadline = rlp_now_ns() + (uint64_t)timeout_ms * 1000000;
         uint32_t v;
         while ((v = rlp_load(&w->done_sync.seq)) != want) {
-            rlp_wait_change(&w->done_sync, v, h->spin_us ? 1000 : 0, 200);
+            rlp_wait_change(&w->done_sync, v, h->client_spin_us, 200);
             if (rlp_load(&w->done_sync.seq) == want)
                 break;
             if (!worker_alive(w) || rlp_now_ns() > deadline) {

@@ -19,7 +19,7 @@
 #endif
 
 #define RLP_MAGIC 0x31504C52u /* "RLP1" */
-#define RLP_VERSION 8
+#define RLP_VERSION 9
 #define RLP_MAX_CARS 8
 
 enum rlp_cmd { RLP_CMD_NONE = 0, RLP_CMD_STEP = 1, RLP_CMD_RESET = 2, RLP_CMD_QUIT = 3 };
@@ -86,8 +86,8 @@ typedef struct {
     uint32_t n_workers, n_cars;
     uint32_t obs_dim, act_dim;
     uint32_t frame_skip;   /* robot ticks (20 ms) per agent step */
-    uint32_t _reserved;
-    uint32_t spin_us;      /* busy-wait budget before sleeping */
+    uint32_t client_spin_us; /* the client's busy-wait budget for a worker's answer before sleeping */
+    uint32_t spin_us;      /* the workers' busy-wait budget for a command before sleeping */
     uint32_t _pad;
     uint64_t total_size, workers_off, obs_off, act_off;
 } rlp_header;

@@ -3,6 +3,7 @@
 #
 #     python scripts/train.py --exp-name first --total-timesteps 50000000
 #     metrics: Weights & Biases, project RLPilot (--no-track to skip it); eval results: runs/<run>/eval/*.csv
+import copy  # rlpilot
 import json
 import os
 import random
@@ -17,6 +18,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import tyro
+from torch.distributions import Distribution  # rlpilot
 from torch.distributions.categorical import (
     Categorical,
 )  # rlpilot: the gear shift is a discrete choice
@@ -30,6 +32,10 @@ from rlpilot.reward import COMPONENTS  # rlpilot
 from rlpilot.starts import KINDS  # rlpilot
 from rlpilot.tracks import Track, allocate, load_split  # rlpilot
 
+# rlpilot: no argument checks in Normal / Categorical (a dozen small ops per call, at every rollout step and minibatch;
+# they only raise on NaN / out-of-support inputs). The numbers are the same.
+Distribution.set_default_validate_args(False)
+
 
 @dataclass
 class Args:
@@ -40,7 +46,7 @@ class Args:
     torch_deterministic: bool = True
     """if toggled, `torch.backends.cudnn.deterministic=False`"""
     cuda: bool = True
-    """if toggled, cuda will be enabled by default"""
+    """if toggled, cuda will be enabled by default (rlpilot: for the PPO update only, see update_device)"""
     track: bool = True  # rlpilot: on by default (was False); off = no metrics logged (eval CSVs still written)
     """if toggled, this experiment will be tracked with Weights and Biases"""
     wandb_project_name: str = "RLPilot"  # rlpilot: was "cleanRL"; the entity defaults to the logged-in account
@@ -232,7 +238,8 @@ class Args:
     eval_every: int = 10_000_000
     """steps between two evaluations: the scenario suite's eval_tiers and eval_drives grid drives of 1 lap per track
     (capped at evaluate.LAP_CAP), validation and training tracks. The last one plays the whole suite and eval_drives
-    drives of 2 full laps too"""
+    drives of 2 full laps too. 0 = no evaluation at all, not even the last (benchmarks: the checkpoint is still
+    saved)"""
     eval_tiers: tuple[str, ...] = ("nominal", "crashed")
     """tiers of the suite played during the run (the last eval plays all). Over 225 checkpoints of the sweeps, mild
     tracked nominal at 0.97-0.98, perturbed and disturbed at 0.82-0.92; crashed is the one that differs (0.1)"""
@@ -248,7 +255,25 @@ class Args:
     rollout_threads: int = 1
     """torch threads while collecting rollouts (small batches: more threads only add overhead)"""
     update_threads: int = 4
-    """torch threads during the PPO update"""
+    """torch threads during the PPO update (on the CPU)"""
+    update_device: str = "auto"
+    """where the PPO update runs: auto (cuda if available and --cuda, else cpu), cpu, cuda or mps. Rollouts and
+    evaluations always run on the CPU: at 48 rows a step, a GPU's launches and copies cost more than the maths
+    (desktop, 2026-12-05: 1.6 ms per rollout step on CUDA vs 0.6 on the CPU; the update's 32 minibatches of 1536 rows
+    2x faster on CUDA)"""
+    cuda_graph: bool = True
+    """with a CUDA update device: each minibatch's step (forward, losses, backward, clipping, Adam) is captured once as
+    a CUDA graph and replayed, instead of launching its ~300 small kernels one by one from Python (desktop,
+    2026-12-05: 88 -> 19 ms per update). Adam runs foreach + capturable instead of fused: the floats round a little
+    differently, the same algorithm"""
+    update_compile: bool = False
+    """torch.compile the minibatch's losses (not with --cuda-graph). CPU, desktop: 291 -> 227 ms per update at 4
+    threads, 226 -> 192 at 8; ~10 s of compiling at the start"""
+    spin_us: int = 0
+    """training workers: µs of busy-waiting for the next command before sleeping (env.py: 0 is as fast for one run on
+    the desktop, and much faster with several runs at once; was 50)"""
+    client_spin_us: int = 0
+    """the trainer: µs of busy-waiting for each worker's answer before sleeping (was 1000)"""
 
     # to be filled in runtime
     batch_size: int = 0
@@ -325,6 +350,7 @@ def make_env(
         heading_pure=args.heading_pure,  # rlpilot
         heading_best=args.heading_best,  # rlpilot
         gamma=args.gamma,  # rlpilot: the heading potential's discount
+        spin_us=args.spin_us, client_spin_us=args.client_spin_us,  # rlpilot
     )
     env = norm = NormalizeObservation(
         env, fixed=observation.FIXED
@@ -396,8 +422,10 @@ class Agent(nn.Module):
         with torch.no_grad():
             self.shift_logits.bias[1] = hold_bias
         self.learned_std = learned_std  # rlpilot: a per-state std (Args.learned_std), created last: off = as before
-        self.logstd_min = torch.tensor(logstd_min(pedal_std_floor, steer_std_floor), dtype=torch.float32)  # rlpilot: not a parameter
-        self.logstd_max = torch.tensor(logstd_max(std_max), dtype=torch.float32)  # rlpilot: not a parameter
+        # rlpilot: not parameters; buffers so that .to(device) moves them, non-persistent so checkpoints don't change
+        self.register_buffer("logstd_min", torch.tensor(logstd_min(pedal_std_floor, steer_std_floor),
+                                                        dtype=torch.float32), persistent=False)
+        self.register_buffer("logstd_max", torch.tensor(logstd_max(std_max), dtype=torch.float32), persistent=False)
         # rlpilot: any std floor or cap set (off: the code path is the one before both existed)
         self.floored = bool((self.logstd_min > LOGSTD_MIN).any() or (self.logstd_max < LOGSTD_MAX).any())
         if learned_std:
@@ -413,23 +441,23 @@ class Agent(nn.Module):
     def get_value(self, x):
         return self.critic(x)
 
-    def get_action_and_value(self, x, action=None, steer_scale=None, shift_mask=None, noise=None):
+    def get_action_and_value(self, x, action=None, steer_scale=None, shift_mask=None, noise=None, entropy=True):
         # rlpilot: steer_scale [n] multiplies the steering's std (steer_noise_scale); the update must pass the same
         # scale the rollout sampled with, so it is stored with the actions. shift_mask [n] (0 / 1): whether the shift
         # choice was used (--gearbox auto ignores it while moving): an unused choice adds nothing to the log-probability
-        # or the entropy
+        # or the entropy. entropy=False (the rollout): not computed, None returned
         h = self.actor_body(x)
         action_mean = self.actor_mean(h)
         if self.learned_std:  # rlpilot: squashed into [LOGSTD_MIN, LOGSTD_MAX], so no state's noise can vanish
             if self.floored:  # rlpilot: --pedal-std-floor / --steer-std-floor
-                lo, hi = self.logstd_min.to(h.device), self.logstd_max.to(h.device)
+                lo, hi = self.logstd_min, self.logstd_max
                 action_logstd = lo + (hi - lo) * torch.sigmoid(self.logstd_head(h))
             else:
                 action_logstd = LOGSTD_MIN + (LOGSTD_MAX - LOGSTD_MIN) * torch.sigmoid(self.logstd_head(h))
         else:
             action_logstd = self.actor_logstd.expand_as(action_mean)
             if self.floored:  # rlpilot: a std floor / cap without a learned std: a clamp
-                action_logstd = torch.clamp(action_logstd, self.logstd_min.to(h.device), self.logstd_max.to(h.device))
+                action_logstd = torch.clamp(action_logstd, self.logstd_min, self.logstd_max)
         action_std = torch.exp(action_logstd)
         if steer_scale is not None:  # rlpilot
             action_std = action_std * torch.stack([steer_scale, torch.ones_like(steer_scale)], 1)
@@ -445,7 +473,7 @@ class Agent(nn.Module):
         logprob = probs.log_prob(action[:, :2]).sum(1) + shift.log_prob(
             action[:, 2].long()
         ) * mask
-        entropy = probs.entropy().sum(1) + shift.entropy() * mask
+        entropy = probs.entropy().sum(1) + shift.entropy() * mask if entropy else None
         return action, logprob, entropy, self.critic(x)
 
     def act_deterministic(
@@ -521,26 +549,136 @@ def car_speed(norm, x):
     return (x[:, SPEED] * float(s) + float(m)).abs() * 50
 
 
-def shift_mask(norm, x):
+def shift_mask(norm, x, speed=None):
     """rlpilot: x [n, obs] normalized observations -> [n] 1 where the policy's shift choice is used, else 0
-    (controls.policy_shifts: always with the manual gearbox, only nearly stopped with the auto one)"""
-    return torch.as_tensor(controls.policy_shifts(car_speed(norm, x).cpu().numpy()), dtype=torch.float32,
-                           device=x.device)
+    (controls.policy_shifts: always with the manual gearbox, only nearly stopped with the auto one). speed: x's
+    car_speed, if already computed"""
+    speed = car_speed(norm, x) if speed is None else speed
+    return torch.as_tensor(controls.policy_shifts(speed.cpu().numpy()), dtype=torch.float32, device=x.device)
 
 
-def steer_noise_scale(norm, x, args):
+def steer_noise_scale(norm, x, args, speed=None):
     """rlpilot: x [n, obs] normalized observations -> [n] multiplier of the steering's std, from the car's speed
     (--steer-noise-power) and whether it is on a long straight (--steer-noise-straight, from the env's last
-    observation, which x is)"""
+    observation, which x is). speed: x's car_speed, if already computed"""
     scale = torch.ones(len(x), device=x.device)
     if args.steer_noise_power != 0:
-        speed = car_speed(norm, x)
+        speed = car_speed(norm, x) if speed is None else speed
         scale = torch.clamp(args.steer_noise_speed / speed.clamp(min=1e-3), max=1.0) ** args.steer_noise_power
         scale = scale.clamp(min=args.steer_noise_floor)
     if args.steer_noise_straight > 0:
         straight = torch.as_tensor(norm.env.on_straight(), dtype=torch.float32, device=x.device)
         scale = scale * (1.0 - (1.0 - args.steer_noise_straight) * straight)
     return scale
+
+
+def minibatch_losses(learner, args, batch, mb_inds):
+    """rlpilot: CleanRL's minibatch losses, moved into a function (unchanged) so they can be compiled or captured.
+    batch: the flattened rollout's tensors by name. Returns (loss, approx_kl, clipfrac, old_approx_kl, pg_loss,
+    v_loss, entropy_loss)"""
+    _, newlogprob, entropy, newvalue = learner.get_action_and_value(
+        batch["obs"][mb_inds], batch["actions"][mb_inds], steer_scale=batch["steer_scales"][mb_inds],
+        shift_mask=batch["shift_masks"][mb_inds]
+    )  # rlpilot: the steering noise's scale the actions were sampled with, which shifts were used
+    logratio = newlogprob - batch["logprobs"][mb_inds]
+    ratio = logratio.exp()
+
+    with torch.no_grad():
+        # calculate approx_kl http://joschu.net/blog/kl-approx.html
+        old_approx_kl = (-logratio).mean()
+        approx_kl = ((ratio - 1) - logratio).mean()
+        clipfrac = ((ratio - 1.0).abs() > args.clip_coef).float().mean()
+
+    mb_advantages = batch["advantages"][mb_inds]
+    if args.norm_adv:
+        mb_advantages = (mb_advantages - mb_advantages.mean()) / (
+            mb_advantages.std() + 1e-8
+        )
+
+    # Policy loss
+    pg_loss1 = -mb_advantages * ratio
+    pg_loss2 = -mb_advantages * torch.clamp(
+        ratio, 1 - args.clip_coef, 1 + args.clip_coef
+    )
+    pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+    # Value loss
+    newvalue = newvalue.view(-1)
+    b_returns, b_values = batch["returns"], batch["values"]
+    if args.clip_vloss:
+        v_loss_unclipped = (newvalue - b_returns[mb_inds]) ** 2
+        v_clipped = b_values[mb_inds] + torch.clamp(
+            newvalue - b_values[mb_inds],
+            -args.clip_coef,
+            args.clip_coef,
+        )
+        v_loss_clipped = (v_clipped - b_returns[mb_inds]) ** 2
+        v_loss_max = torch.max(v_loss_unclipped, v_loss_clipped)
+        v_loss = 0.5 * v_loss_max.mean()
+    else:
+        v_loss = 0.5 * ((newvalue - b_returns[mb_inds]) ** 2).mean()
+
+    entropy_loss = entropy.mean()
+    loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
+    return loss, approx_kl, clipfrac, old_approx_kl, pg_loss, v_loss, entropy_loss
+
+
+def minibatch_step(learner, optimizer, args, batch, mb_inds, losses=minibatch_losses):
+    """rlpilot: one minibatch's gradient step. Returns the minibatch's statistics as tensors (no wait for the device):
+    (approx_kl, clipfrac, grad_norm before clipping, old_approx_kl, pg_loss, v_loss, entropy_loss)"""
+    loss, approx_kl, clipfrac, old_approx_kl, pg_loss, v_loss, entropy_loss = losses(learner, args, batch, mb_inds)
+    optimizer.zero_grad(set_to_none=False)  # rlpilot: kept allocated (a CUDA graph needs fixed addresses); same sums
+    loss.backward()
+    grad_norm = nn.utils.clip_grad_norm_(learner.parameters(), args.max_grad_norm)
+    optimizer.step()
+    return approx_kl, clipfrac, grad_norm, old_approx_kl.detach(), pg_loss.detach(), v_loss.detach(), entropy_loss.detach()
+
+
+class GraphedStep:
+    """rlpilot: --cuda-graph. minibatch_step captured once in a CUDA graph on fixed buffers: load() copies the
+    rollout's batch in, step(mb_inds) replays the graph for one minibatch. The optimizer must be Adam with
+    capturable=True and a tensor lr. Capturing needs warm-up steps (they allocate the gradients and Adam's state):
+    the weights and Adam's state are put back afterwards, so training starts from the same point."""
+
+    def __init__(self, learner, optimizer, args, shapes: dict, device):
+        # ones, not zeros: the warm-up's placeholder batch must give finite numbers (a steer scale of 0 is a std of 0)
+        self.batch = {k: torch.ones((args.batch_size,) + tuple(s), device=device) for k, s in shapes.items()}
+        self.mb = torch.zeros(args.minibatch_size, dtype=torch.long, device=device)
+        params = [p.detach().clone() for p in learner.parameters()]
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(3):
+                minibatch_step(learner, optimizer, args, self.batch, self.mb)
+        torch.cuda.current_stream().wait_stream(side)
+        with torch.no_grad():  # back to the start, in place (the graph reads these very tensors)
+            for p, v in zip(learner.parameters(), params):
+                p.copy_(v)
+            for state in optimizer.state.values():  # Adam's step count and moments, as never stepped
+                for v in state.values():
+                    if torch.is_tensor(v):
+                        v.zero_()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.out = minibatch_step(learner, optimizer, args, self.batch, self.mb)
+
+    def load(self, batch: dict) -> None:
+        for k, v in batch.items():
+            self.batch[k].copy_(v.reshape(self.batch[k].shape))
+
+    def step(self, mb_inds):
+        self.mb.copy_(mb_inds)
+        self.graph.replay()
+        return [t.clone() for t in self.out]  # the next replay overwrites the outputs
+
+
+def set_lr(optimizer, lr: float) -> None:
+    """rlpilot: in place when the lr is a tensor (--cuda-graph: the graph reads it)"""
+    group = optimizer.param_groups[0]
+    if torch.is_tensor(group["lr"]):
+        group["lr"].fill_(lr)
+    else:
+        group["lr"] = lr
 
 
 # rlpilot: the metrics are logged to W&B in numbered sections: 2_ppo (health), 3_eval (every tier of both splits),
@@ -646,53 +784,74 @@ if __name__ == "__main__":
     torch.manual_seed(args.seed)
     torch.backends.cudnn.deterministic = args.torch_deterministic
 
-    device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
+    # rlpilot: two devices. The rollout (and the evals) run `agent` on the CPU; the update trains `learner` on the
+    # update device (the same module when that is the CPU), copied back into `agent` after each update.
+    if args.update_device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
+    else:
+        device = torch.device(args.update_device)
+    cpu = torch.device("cpu")
 
     # env setup
     envs, norm = make_env(args)  # rlpilot
 
     agent = Agent(envs, args.hidden, args.hold_bias, args.activation, args.first_gain, args.learned_std,
-                  args.pedal_std_floor, args.steer_std_floor, args.std_max).to(
-        device
-    )  # rlpilot: hidden width, hold bias
-    optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
+                  args.pedal_std_floor, args.steer_std_floor, args.std_max)  # rlpilot: hidden width, hold bias; CPU
+    learner = agent if device == cpu else copy.deepcopy(agent).to(device)  # rlpilot
+    # rlpilot: fused Adam on CUDA (one kernel for every parameter instead of a dozen per tensor)
+    use_graph = device.type == "cuda" and args.cuda_graph  # rlpilot
+    if use_graph:  # rlpilot: Adam inside a CUDA graph: its step count and lr live on the GPU
+        optimizer = optim.Adam(learner.parameters(), lr=torch.tensor(args.learning_rate, device=device), eps=1e-5,
+                               capturable=True, foreach=True)
+    else:
+        optimizer = optim.Adam(learner.parameters(), lr=args.learning_rate, eps=1e-5,
+                               **({"fused": True} if device.type == "cuda" else {}))
+    losses_fn = minibatch_losses  # rlpilot: --update-compile
+    if args.update_compile and not use_graph:
+        losses_fn = torch.compile(minibatch_losses)
 
     # ALGO Logic: Storage setup
-    obs = torch.zeros(
-        (args.num_steps, args.num_envs) + envs.single_observation_space.shape
-    ).to(device)
-    actions = torch.zeros(
-        (args.num_steps, args.num_envs) + envs.single_action_space.shape
-    ).to(device)
-    logprobs = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    values = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    steer_scales = torch.ones((args.num_steps, args.num_envs)).to(device)  # rlpilot: see steer_noise_scale
-    shift_masks = torch.ones((args.num_steps, args.num_envs)).to(device)  # rlpilot: see shift_mask
-    stds = torch.zeros((args.num_steps, args.num_envs, 2)).to(device)  # rlpilot: the std applied, for the logs
-    speeds = torch.zeros((args.num_steps, args.num_envs)).to(device)  # rlpilot: m/s, for the logs
-    means = torch.zeros((args.num_steps, args.num_envs, 2)).to(device)  # rlpilot: the Gaussian's mean, for the logs
+    # rlpilot: on the CPU, where the rollout runs (the batch goes to the update device once per update)
+    obs = torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape)
+    actions = torch.zeros((args.num_steps, args.num_envs) + envs.single_action_space.shape)
+    logprobs = torch.zeros((args.num_steps, args.num_envs))
+    rewards = torch.zeros((args.num_steps, args.num_envs))
+    dones = torch.zeros((args.num_steps, args.num_envs))
+    values = torch.zeros((args.num_steps, args.num_envs))
+    steer_scales = torch.ones((args.num_steps, args.num_envs))  # rlpilot: see steer_noise_scale
+    shift_masks = torch.ones((args.num_steps, args.num_envs))  # rlpilot: see shift_mask
+    stds = torch.zeros((args.num_steps, args.num_envs, 2))  # rlpilot: the std applied, for the logs
+    speeds = torch.zeros((args.num_steps, args.num_envs))  # rlpilot: m/s, for the logs
+    means = torch.zeros((args.num_steps, args.num_envs, 2))  # rlpilot: the Gaussian's mean, for the logs
 
     # TRY NOT TO MODIFY: start the game
     global_step = 0
     start_time = time.time()
     next_obs, _ = envs.reset(seed=args.seed)
-    next_obs = torch.Tensor(next_obs).to(device)
-    next_done = torch.zeros(args.num_envs).to(device)
+    next_obs = torch.Tensor(next_obs)
+    next_done = torch.zeros(args.num_envs)
     colored = ColoredNoise(args.num_envs, args.noise_beta, args.noise_dims, args.seed) if args.noise_beta > 0 \
         else None  # rlpilot: off = probs.sample(), as CleanRL
     torch.set_num_threads(args.rollout_threads)  # rlpilot
     next_eval, best = args.eval_every, -1.0  # rlpilot
     backwards = deque(maxlen=200)  # rlpilot: did crashed starts facing backwards escape (not fail), the last 200
-    suite = evaluate.Suite(
-        [r for r in evaluate.load_suite(("validation", "train")) if r["tier"] in args.eval_tiers], args.eval_workers
-    )  # rlpilot: the eval's workers, up for the whole run (starting them takes ~12 s)
-    laps = evaluate.GridLaps(load_split()["validation"] + load_split()["train"], laps=1)  # rlpilot: same
+    suite = laps = None
+    if args.eval_every > 0:  # rlpilot: --eval-every 0 = no evaluation, no eval workers
+        suite = evaluate.Suite(
+            [r for r in evaluate.load_suite(("validation", "train")) if r["tier"] in args.eval_tiers],
+            args.eval_workers,
+        )  # rlpilot: the eval's workers, up for the whole run (starting them takes ~12 s)
+        laps = evaluate.GridLaps(load_split()["validation"] + load_split()["train"], laps=1)  # rlpilot: same
     bar = tqdm(total=args.num_iterations * args.batch_size, unit="step", unit_scale=True, desc="train",
                dynamic_ncols=True, smoothing=0.05)  # rlpilot: replaces the SPS print
+    # rlpilot: wall seconds per phase (5_perf/*, and a summary at the end): the policy's forward passes in the rollout,
+    # the env steps (the simulator and the env's Python, resets included), the update, the evals
+    clock = time.perf_counter
+    spent = dict.fromkeys(("policy", "env", "update", "eval"), 0.0)
+    run_t0 = clock()
 
     for iteration in range(1, args.num_iterations + 1):
+        iter_t0, iter_spent = clock(), dict(spent)  # rlpilot
         # Annealing the rate if instructed to do so.
         if args.anneal_lr:
             frac = 1.0 - (iteration - 1.0) / (
@@ -703,7 +862,7 @@ if __name__ == "__main__":
                 done_steps = (iteration - 1) * args.batch_size
                 frac = min(1.0, max(0.0, (horizon - done_steps) / max(horizon - args.lr_decay_start, 1)))
             lrnow = frac * args.learning_rate
-            optimizer.param_groups[0]["lr"] = lrnow
+            set_lr(optimizer, lrnow)  # rlpilot: in place on a tensor lr
         if args.lost_control_ramp[1] > 0:  # rlpilot: --lost-control-ramp, like width_fade
             lo, hi = args.lost_control_ramp
             done_steps = (iteration - 1) * args.batch_size
@@ -727,23 +886,28 @@ if __name__ == "__main__":
             dones[step] = next_done
 
             # ALGO LOGIC: action logic
+            t_policy = clock()  # rlpilot
             with torch.no_grad():
-                steer_scales[step] = steer_noise_scale(norm, next_obs, args)  # rlpilot
-                shift_masks[step] = shift_mask(norm, next_obs)  # rlpilot
-                noise = None if colored is None else torch.as_tensor(colored.draw(), dtype=torch.float32,
-                                                                     device=device)  # rlpilot
+                speed = car_speed(norm, next_obs)  # rlpilot: once, for the three uses below
+                steer_scales[step] = steer_noise_scale(norm, next_obs, args, speed)  # rlpilot
+                shift_masks[step] = shift_mask(norm, next_obs, speed)  # rlpilot
+                noise = None if colored is None else torch.as_tensor(colored.draw(), dtype=torch.float32)  # rlpilot
                 action, logprob, _, value = agent.get_action_and_value(next_obs, steer_scale=steer_scales[step],
-                                                                       shift_mask=shift_masks[step], noise=noise)
+                                                                       shift_mask=shift_masks[step], noise=noise,
+                                                                       entropy=False)  # rlpilot: unused here
                 values[step] = value.flatten()
-                stds[step], speeds[step] = agent.last_std, car_speed(norm, next_obs)  # rlpilot
+                stds[step], speeds[step] = agent.last_std, speed  # rlpilot
                 means[step] = agent.last_mean  # rlpilot
             actions[step] = action
             logprobs[step] = logprob
 
             # TRY NOT TO MODIFY: execute the game and log data.
+            t_env = clock()  # rlpilot
+            spent["policy"] += t_env - t_policy
             next_obs, reward, terminations, truncations, infos = envs.step(
-                action.cpu().numpy()
+                action.numpy()  # rlpilot: on the CPU already
             )
+            spent["env"] += clock() - t_env  # rlpilot
             next_done = np.logical_or(terminations, truncations)
             if colored is not None:  # rlpilot: a fresh noise sequence for each new episode
                 colored.refresh(np.flatnonzero(next_done))
@@ -753,15 +917,15 @@ if __name__ == "__main__":
             if truncations.any():
                 cut = np.flatnonzero(truncations)
                 with torch.no_grad():
-                    final = torch.Tensor(infos["final_obs"][cut]).to(device)
+                    final = torch.Tensor(infos["final_obs"][cut])
                     reward = reward.copy()
                     reward[cut] += (
-                        args.gamma * agent.get_value(final).flatten().cpu().numpy()
+                        args.gamma * agent.get_value(final).flatten().numpy()
                     )
-            rewards[step] = torch.tensor(reward).to(device).view(-1)
+            rewards[step] = torch.tensor(reward).view(-1)
             next_obs, next_done = (
-                torch.Tensor(next_obs).to(device),
-                torch.Tensor(next_done).to(device),
+                torch.Tensor(next_obs),
+                torch.Tensor(next_done),
             )
 
             if "episode_end" in infos:  # rlpilot: our env's per-episode statistics
@@ -818,7 +982,7 @@ if __name__ == "__main__":
         # bootstrap value if not done
         with torch.no_grad():
             next_value = agent.get_value(next_obs).reshape(1, -1)
-            advantages = torch.zeros_like(rewards).to(device)
+            advantages = torch.zeros_like(rewards)  # rlpilot: on the CPU (256 tiny steps: faster than on a GPU)
             lastgaelam = 0
             for t in reversed(range(args.num_steps)):
                 if t == args.num_steps - 1:
@@ -847,91 +1011,66 @@ if __name__ == "__main__":
                     logs[f"2_ppo/std_pressure_pedal_{band}"] = pressure[..., 1][sel].mean().item()
 
         # flatten the batch
-        b_obs = obs.reshape((-1,) + envs.single_observation_space.shape)
-        b_logprobs = logprobs.reshape(-1)
-        b_actions = actions.reshape((-1,) + envs.single_action_space.shape)
-        b_advantages = advantages.reshape(-1)
-        b_returns = returns.reshape(-1)
-        b_values = values.reshape(-1)
-        b_steer_scales = steer_scales.reshape(-1)  # rlpilot
-        b_shift_masks = shift_masks.reshape(-1)  # rlpilot
+        # rlpilot: and move it to the update device, once (by name: minibatch_losses reads it)
+        batch = {
+            "obs": obs.reshape((-1,) + envs.single_observation_space.shape),
+            "logprobs": logprobs.reshape(-1),
+            "actions": actions.reshape((-1,) + envs.single_action_space.shape),
+            "advantages": advantages.reshape(-1),
+            "returns": returns.reshape(-1),
+            "values": values.reshape(-1),
+            "steer_scales": steer_scales.reshape(-1),  # rlpilot
+            "shift_masks": shift_masks.reshape(-1),  # rlpilot
+        }
 
         # Optimizing the policy and value network
+        t_update = clock()  # rlpilot
         torch.set_num_threads(args.update_threads)  # rlpilot
+        if use_graph:  # rlpilot: --cuda-graph, captured at the first update
+            if iteration == 1:
+                graphed = GraphedStep(learner, optimizer, args, {k: v.shape[1:] for k, v in batch.items()}, device)
+            graphed.load(batch)
+            step_fn = graphed.step
+        else:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            step_fn = lambda mb: minibatch_step(learner, optimizer, args, batch, mb, losses_fn)  # noqa: E731
         b_inds = np.arange(args.batch_size)
+        # rlpilot: the per-minibatch statistics stay tensors on the update device until the update is over: a .item()
+        # per minibatch waits for the GPU each time (3 x 32 waits per update)
         clipfracs = []
         grad_norms = []  # rlpilot: before clipping, one per minibatch
         epoch_kls = []  # rlpilot: per epoch, the mean approx_kl of its minibatches (each measured before its own step)
         for epoch in range(args.update_epochs):
             np.random.shuffle(b_inds)
+            d_inds = torch.as_tensor(b_inds, device=device)  # rlpilot: one copy per epoch, not one per minibatch
             epoch_kls.append([])
             for start in range(0, args.batch_size, args.minibatch_size):
                 end = start + args.minibatch_size
-                mb_inds = b_inds[start:end]
-
-                _, newlogprob, entropy, newvalue = agent.get_action_and_value(
-                    b_obs[mb_inds], b_actions[mb_inds], steer_scale=b_steer_scales[mb_inds],
-                    shift_mask=b_shift_masks[mb_inds]
-                )  # rlpilot: the steering noise's scale the actions were sampled with, which shifts were used
-                logratio = newlogprob - b_logprobs[mb_inds]
-                ratio = logratio.exp()
-
-                with torch.no_grad():
-                    # calculate approx_kl http://joschu.net/blog/kl-approx.html
-                    old_approx_kl = (-logratio).mean()
-                    approx_kl = ((ratio - 1) - logratio).mean()
-                    epoch_kls[-1].append(approx_kl.item())  # rlpilot
-                    clipfracs += [
-                        ((ratio - 1.0).abs() > args.clip_coef).float().mean().item()
-                    ]
-
-                mb_advantages = b_advantages[mb_inds]
-                if args.norm_adv:
-                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (
-                        mb_advantages.std() + 1e-8
-                    )
-
-                # Policy loss
-                pg_loss1 = -mb_advantages * ratio
-                pg_loss2 = -mb_advantages * torch.clamp(
-                    ratio, 1 - args.clip_coef, 1 + args.clip_coef
-                )
-                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
-
-                # Value loss
-                newvalue = newvalue.view(-1)
-                if args.clip_vloss:
-                    v_loss_unclipped = (newvalue - b_returns[mb_inds]) ** 2
-                    v_clipped = b_values[mb_inds] + torch.clamp(
-                        newvalue - b_values[mb_inds],
-                        -args.clip_coef,
-                        args.clip_coef,
-                    )
-                    v_loss_clipped = (v_clipped - b_returns[mb_inds]) ** 2
-                    v_loss_max = torch.max(v_loss_unclipped, v_loss_clipped)
-                    v_loss = 0.5 * v_loss_max.mean()
-                else:
-                    v_loss = 0.5 * ((newvalue - b_returns[mb_inds]) ** 2).mean()
-
-                entropy_loss = entropy.mean()
-                loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
-
-                optimizer.zero_grad()
-                loss.backward()
-                grad_norms.append(nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm).item())  # rlpilot: logged
-                optimizer.step()
+                mb_inds = d_inds[start:end]
+                # rlpilot: CleanRL's losses and step, in minibatch_losses / minibatch_step
+                approx_kl, clipfrac, grad_norm, old_approx_kl, pg_loss, v_loss, entropy_loss = step_fn(mb_inds)
+                epoch_kls[-1].append(approx_kl)  # rlpilot
+                clipfracs.append(clipfrac)
+                grad_norms.append(grad_norm)  # rlpilot: logged
 
             if args.target_kl is not None and approx_kl > args.target_kl:
                 break
         torch.set_num_threads(args.rollout_threads)  # rlpilot
+        if learner is not agent:  # rlpilot: the rollout's copy gets the new weights
+            agent.load_state_dict(learner.state_dict())
+        # rlpilot: the update's statistics, back as numbers in one go
+        epoch_kls = [torch.stack(k).tolist() for k in epoch_kls]
+        clipfracs = torch.stack(clipfracs).tolist()
+        grad_norms = torch.stack(grad_norms).tolist()
+        spent["update"] += clock() - t_update  # rlpilot: .tolist() waited for the device
 
-        y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
+        y_pred, y_true = values.reshape(-1).numpy(), returns.reshape(-1).numpy()  # rlpilot: the CPU copies
         var_y = np.var(y_true)
         explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
 
         # TRY NOT TO MODIFY: record rewards for plotting purposes
         # rlpilot: grouped under 2_ppo and 5_perf, logged to W&B; old_approx_kl dropped
-        logs["2_ppo/learning_rate"] = optimizer.param_groups[0]["lr"]
+        logs["2_ppo/learning_rate"] = float(optimizer.param_groups[0]["lr"])
         logs["2_ppo/width_bonus"] = norm.env.reward.width_bonus  # rlpilot
         logs["2_ppo/line_bonus"] = norm.env.reward.line_bonus  # rlpilot
         logs["2_ppo/value_loss"] = v_loss.item()
@@ -959,22 +1098,37 @@ if __name__ == "__main__":
             refresh=False,
         )
         logs["5_perf/SPS"] = int(global_step / (time.time() - start_time))
+        # rlpilot: this iteration's seconds per phase (the eval's, if any, is 5_perf/eval_seconds at its own step)
+        for k in ("policy", "env", "update"):
+            logs[f"5_perf/{k}_seconds"] = spent[k] - iter_spent[k]
+        logs["5_perf/other_seconds"] = clock() - iter_t0 - sum(spent[k] - iter_spent[k] for k in spent)
         wandb.log(logs | {"global_step": global_step})  # rlpilot
 
-        if (
+        if args.eval_every <= 0:  # rlpilot: no evals: just the last checkpoint
+            if iteration == args.num_iterations:
+                torch.save({"agent": agent.state_dict(), "obs_mean": norm.obs_rms.mean, "obs_var": norm.obs_rms.var,
+                            "epsilon": norm.epsilon, "obs_fixed": norm.fixed, "args": vars(args), "step": global_step,
+                            "metrics": {}}, run_dir / "checkpoints" / f"{global_step:010d}.pt")
+        elif (
             global_step >= next_eval or iteration == args.num_iterations
         ):  # rlpilot: evaluate and checkpoint
+            t_eval = clock()  # rlpilot
             bar.set_description("eval")  # rlpilot
             best = run_eval(
-                agent.cpu(), norm, args, global_step, run_dir, best, suite, laps,
+                agent, norm, args, global_step, run_dir, best, suite, laps,  # rlpilot: on the CPU already
                 final=iteration == args.num_iterations,
             )
             bar.set_description("train")
-            agent.to(device)
             next_eval += args.eval_every
+            spent["eval"] += clock() - t_eval  # rlpilot
 
     bar.close()  # rlpilot
+    total = clock() - run_t0  # rlpilot: where the run's time went
+    print(f"time: {total / 60:.1f} min = " + ", ".join(f"{k} {v / 60:.1f}" for k, v in spent.items())
+          + f", other {(total - sum(spent.values())) / 60:.1f} (policy and env: the rollout's); "
+          f"{global_step / max(total - spent['eval'], 1e-9):.0f} steps/s training", flush=True)
     envs.close()
-    suite.close()  # rlpilot
-    laps.close()  # rlpilot
+    if suite is not None:  # rlpilot
+        suite.close()
+        laps.close()
     wandb.finish()  # rlpilot: waits for the last uploads

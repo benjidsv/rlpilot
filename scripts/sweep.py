@@ -15,6 +15,14 @@ depend on train.py's defaults.
 
 On a terminal, each run's header is followed by train.py's progress bar (live for the current run, kept with its final
 numbers for the finished ones); the log gets the whole output. The sweep's end time comes from the runs it timed.
+
+--parallel N runs N trainings at once (in the same seed-major order: a slot that frees takes the next run). One run
+leaves most of the machine idle (the rollout is a serial loop: the policy, then the sim, then Python; the update leaves
+the workers asleep): on the desktop (8 cores / 16 threads, training only, no spinning waits), one run does ~20k
+steps/s, 3 at once 48k in all, 4 54k, 6 62k (2026-12-05). Results don't depend on it: each run steps its workers in
+lockstep and the engine is deterministic. Each run needs ~4-5 GB of RAM (its 48 training workers, the eval's ~90 kept
+up, ~25 MB each, and the trainer itself), so mind the RAM before going past 3-4.
+With --parallel, the terminal shows one live line per running run.
 """
 
 import argparse
@@ -25,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -722,6 +731,96 @@ def run(cmd: list[str], log_path: Path) -> int:
                 sys.stdout.write("\n")
 
 
+class Job:
+    """One training running in the background (--parallel): its whole output to the log, its last progress bar kept
+    for the status lines."""
+
+    def __init__(self, name: str, seed: int, cmd: list[str], log_path: Path):
+        self.name, self.seed, self.t0, self.bar = name, seed, time.time(), "starting"
+        self.log = open(log_path, "wb")
+        env = os.environ | {"PYTHONUNBUFFERED": "1"}
+        self.p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending = ""
+        while chunk := os.read(self.p.stdout.fileno(), 65536):
+            self.log.write(chunk)
+            self.log.flush()
+            *done, pending = re.split(r"[\r\n]", pending + decoder.decode(chunk))
+            bars = [s for s in (*done, pending) if s.startswith(("train:", "eval:"))]
+            if bars:
+                self.bar = bars[-1]
+
+    def finish(self) -> int:
+        code = self.p.wait()
+        self.reader.join()
+        self.log.close()
+        return code
+
+    def kill(self):
+        if self.p.poll() is None:
+            self.p.kill()
+
+
+def run_parallel(todo: list[tuple[str, int]], parallel: int, steps: int, out: Path, per_run: float) -> None:
+    """Runs `todo` with up to `parallel` trainings at once, in order. On a terminal, one live line per running job
+    under the finished runs' lines."""
+    show = sys.stdout.isatty()
+    queue, jobs, timed, drawn = list(todo), [], [], 0
+
+    def say(text: str = ""):
+        nonlocal drawn
+        if show and drawn:  # clear the status lines, print, the next redraw puts them back
+            sys.stdout.write(f"\x1b[{drawn}A\r\x1b[J")
+            drawn = 0
+        if text:
+            print(text, flush=True)
+
+    def redraw():
+        nonlocal drawn
+        if not show:
+            return
+        say()
+        width = shutil.get_terminal_size().columns
+        lines = [f"  {j.name} s{j.seed}: {j.bar}"[: width - 1] for j in jobs]
+        sys.stdout.write("".join(line + "\n" for line in lines))
+        sys.stdout.flush()
+        drawn = len(lines)
+
+    try:
+        while queue or jobs:
+            while queue and len(jobs) < parallel:
+                v, s = queue.pop(0)
+                name = v if steps == STEPS else f"{prefix(steps)}-{v}"
+                estimate = sum(timed) / len(timed) if timed else per_run  # minutes per run, side by side
+                left = len(queue) + len(jobs) + 1  # runs not finished, this one included
+                end = time.strftime("%H:%M", time.localtime(time.time() + left * estimate * 60 / parallel))
+                say(f"[{time.strftime('%H:%M')}] {len(todo) - len(queue)}/{len(todo)} {name} seed {s} started"
+                    f"   (sweep done ~{end})")
+                jobs.append(Job(name, s, command(v, s, steps), out / f"{name}-s{s}.log"))
+            for j in [j for j in jobs if j.p.poll() is not None]:
+                jobs.remove(j)
+                code = j.finish()
+                minutes = (time.time() - j.t0) / 60
+                if code == 0:
+                    timed.append(minutes)
+                with open(out / "status.tsv", "a") as f:
+                    f.write(f"{time.strftime('%Y-%m-%d %H:%M')}\t{j.name}\t{j.seed}\t{code}\t{minutes:.1f}\n")
+                say(f"[{time.strftime('%H:%M')}] {j.name} seed {j.seed}: exit {code}, {minutes:.1f} min"
+                    + ("  <- FAILED, see the log" if code else "") + f"   ({j.bar.split('|')[-1].strip()})")
+            redraw()
+            time.sleep(1.0)
+    except BaseException:  # don't leave trainings running
+        for j in jobs:
+            j.kill()
+        raise
+    finally:
+        say()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument(
@@ -739,6 +838,8 @@ def main():
     )
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--prefix", default="sw", help="run name prefix (default sw): <prefix>10m-<variant>")
+    p.add_argument("--parallel", type=int, default=1,
+                   help="trainings at once (default 1). Desktop (8 cores): 3 gave 2.1x the throughput of 1")
     a = p.parse_args()
     global PREFIX
     PREFIX = a.prefix
@@ -749,7 +850,11 @@ def main():
     per_run = 8.5 * a.steps / STEPS  # minutes, a guess until this sweep has timed a run
     print(
         f"{len(todo)} runs to go ({len(variants) * len(a.seeds) - len(todo)} done), ~{len(todo) * per_run / 60:.1f} h"
+        + (f" one at a time ({a.parallel} at once: less)" if a.parallel > 1 else "")
     )
+    if a.parallel > 1 and not a.dry_run:
+        run_parallel(todo, a.parallel, a.steps, out, per_run)
+        return
     timed = []  # minutes of this sweep's finished runs
     for i, (v, s) in enumerate(todo):
         cmd = command(v, s, a.steps)

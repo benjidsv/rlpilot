@@ -19,7 +19,7 @@
 #include "../sync.h"
 
 extern char **environ;
-rlp_header *rlp_create(const char *, uint32_t, uint32_t, uint32_t, uint32_t);
+rlp_header *rlp_create(const char *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 void rlp_destroy(rlp_header *, const char *);
 int rlp_wait_ready(rlp_header *, uint32_t, int32_t *);
 int rlp_exchange(rlp_header *, const uint32_t *, uint32_t, int32_t *);
@@ -56,7 +56,7 @@ int main(int argc, char **argv)
     snprintf(worker, sizeof worker, "%.*s/rlpilot-worker", (int)(strrchr(exe, '/') - exe), exe);
     snprintf(shm, sizeof shm, "/rlpb%d", getpid());
 
-    rlp_header *h = rlp_create(shm, n, 1, fs, spin);
+    rlp_header *h = rlp_create(shm, n, 1, fs, spin, spin ? 1000 : 0);
     if (!h) {
         perror("rlp_create");
         return 1;

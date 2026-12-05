@@ -360,7 +360,10 @@ class GridLaps:
         rng = np.random.default_rng(seed)
         obs, _ = env.reset()
         active = np.ones(n, bool)
-        prev_laps = env._raw[:, F["laps"]].copy()
+        LAPS, LAST_LAP, DFS = F["laps"], F["last_lap_time"], F["dist_from_start"]
+        prev_laps = env._raw[:, LAPS].copy()
+        # The bookkeeping is vectorized over the envs (it was a Python loop per env, with env.seconds() recomputed for
+        # every env: ~0.4 ms a step at 38 tracks); the same operations, in the same order for each env.
         while active.any():
             action = policy(obs)
             if jitter > 0:
@@ -369,36 +372,44 @@ class GridLaps:
             before_d, before_t = distance.copy(), now.copy()
             obs, _, term, trunc, info = env.step(action, active)
             raw = env._raw
-            for i in np.flatnonzero(active):
-                done = term[i] or trunc[i]
-                if done:  # the env has already moved on to its next start: read this episode from its stats
-                    e = info["episode_end"]
-                    distance[i], now[i] = e["distance"][i], e["seconds"][i]
-                    if e["lost_control"][i] and np.isnan(clean_d[i]):
-                        clean_d[i], clean_s[i], lost[i] = e["lost_at"][i], now[i], True
-                    if e["lost_control"][i] and not incidents[i]:  # lost on its very last step
+            done = (term | trunc) & active
+            going = active & ~done
+            if done.any():  # these envs have already moved on to their next start: read the episode from its stats
+                e = info["episode_end"]
+                distance[done], now[done] = e["distance"][done], e["seconds"][done]
+                lc = done & (e["lost_control"] != 0)
+                first = lc & np.isnan(clean_d)
+                clean_d[first], clean_s[first], lost[first] = e["lost_at"][first], now[first], True
+                for i in np.flatnonzero(lc):
+                    if not incidents[i]:  # lost on its very last step
                         incidents[i].append(float(e["lost_s"][i]))
-                else:
-                    now[i] = env.seconds()[i]
-                    if env._lost[i] and np.isnan(clean_d[i]):
-                        clean_d[i], clean_s[i], lost[i] = env._lost_at[i], now[i], True
-                    if not flying and raw[i, F["laps"]] > prev_laps[i] and raw[i, F["laps"]] >= 2:
-                        times[i].append(float(raw[i, F["last_lap_time"]]))
-                    distance[i] = env.reward.raced[i]
-                    is_lost = bool(env.reward.lost[:, i].any())
-                    if is_lost and not was_lost[i] and distance[i] - last_inc[i] >= INCIDENT_GAP:
-                        incidents[i].append(float(raw[i, F["dist_from_start"]]))
-                        last_inc[i] = distance[i]
-                    was_lost[i] = is_lost
-                prev_laps[i] = raw[i, F["laps"]]
-                for m, t_m in at.items():  # interpolated within the step
-                    if np.isnan(t_m[i]) and distance[i] >= m > before_d[i]:
-                        t_m[i] = before_t[i] + (now[i] - before_t[i]) * (m - before_d[i]) / (distance[i] - before_d[i])
-                if (not flying and len(times[i]) >= laps) or done:
-                    active[i] = False
-                    end[i] = "laps_done" if not flying and len(times[i]) >= laps else ENDS[info["episode_end"]["end"][i]]
-                    if np.isnan(clean_d[i]):  # never lost control
-                        clean_d[i], clean_s[i] = distance[i], now[i]
+            if going.any():
+                now[going] = env.seconds()[going]
+                first = going & env._lost & np.isnan(clean_d)
+                clean_d[first], clean_s[first], lost[first] = env._lost_at[first], now[first], True
+                if not flying:
+                    for i in np.flatnonzero(going & (raw[:, LAPS] > prev_laps) & (raw[:, LAPS] >= 2)):
+                        times[i].append(float(raw[i, LAST_LAP]))
+                distance[going] = env.reward.raced[going]
+                is_lost = env.reward.lost.any(axis=0)
+                inc = going & is_lost & ~was_lost & (distance - last_inc >= INCIDENT_GAP)
+                for i in np.flatnonzero(inc):
+                    incidents[i].append(float(raw[i, DFS]))
+                last_inc[inc] = distance[inc]
+                was_lost[going] = is_lost[going]
+            prev_laps[active] = raw[active, LAPS]
+            for m, t_m in at.items():  # interpolated within the step
+                hit = active & np.isnan(t_m) & (distance >= m) & (m > before_d)
+                if hit.any():
+                    t_m[hit] = before_t[hit] + (now[hit] - before_t[hit]) * (m - before_d[hit]) \
+                        / (distance[hit] - before_d[hit])
+            lapped = np.array([len(t) >= laps for t in times]) if not flying else np.zeros(n, bool)
+            finish = active & (lapped | done)
+            for i in np.flatnonzero(finish):
+                end[i] = "laps_done" if lapped[i] else ENDS[info["episode_end"]["end"][i]]
+            never = finish & np.isnan(clean_d)  # never lost control
+            clean_d[never], clean_s[never] = distance[never], now[never]
+            active &= ~finish
         out = []
         for i, t in enumerate(self.tracks):
             s0 = self.offset * self.length[i]

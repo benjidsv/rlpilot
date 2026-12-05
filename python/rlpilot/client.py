@@ -91,7 +91,7 @@ def run_worker_once(race: str, args: list[str], timeout: float = 600) -> None:
 
 class Header(C.Structure):
     _fields_ = [(n, C.c_uint32) for n in ("magic", "version", "n_workers", "n_cars", "obs_dim", "act_dim",
-                                         "frame_skip", "_reserved", "spin_us", "_pad")] + \
+                                         "frame_skip", "client_spin_us", "spin_us", "_pad")] + \
                [(n, C.c_uint64) for n in ("total_size", "workers_off", "obs_off", "act_off")]
 
 
@@ -105,7 +105,7 @@ class Worker(C.Structure):  # mirrors rlp_worker (two 64-byte aligned halves)
 def _load_lib() -> C.CDLL:
     lib = C.CDLL(str(CLIENT_LIB))
     lib.rlp_create.restype = C.c_void_p
-    lib.rlp_create.argtypes = [C.c_char_p] + [C.c_uint32] * 4
+    lib.rlp_create.argtypes = [C.c_char_p] + [C.c_uint32] * 5
     lib.rlp_destroy.argtypes = [C.c_void_p, C.c_char_p]
     lib.rlp_wait_ready.argtypes = [C.c_void_p, C.c_uint32, C.POINTER(C.c_int32)]
     lib.rlp_exchange.argtypes = [C.c_void_p, C.c_void_p, C.c_uint32, C.POINTER(C.c_int32)]
@@ -120,17 +120,20 @@ class WorkerError(RuntimeError):
 
 
 class Client:
-    """Shared-memory block + one rlpilot-worker process per race in `races` (one car each)."""
+    """Shared-memory block + one rlpilot-worker process per race in `races` (one car each).
+
+    spin_us: how long a worker busy-waits for its next command before it sleeps (on a futex); client_spin_us: how long
+    the client busy-waits for each answer. A spin only pays when the wait is shorter than it."""
 
     def __init__(self, races: list[str], frame_skip: int = 2, spin_us: int = 50, run_dir: str | Path | None = None,
-                 timeout_ms: int = 30000):
+                 timeout_ms: int = 30000, client_spin_us: int = 1000):
         n = len(races)
         if not 0 < n <= MAX_WORKERS:
             raise ValueError(f"{n} workers: rlp_exchange supports 1 to {MAX_WORKERS}")
         self.lib = _load_lib()
         self.n_workers, self.timeout_ms = n, timeout_ms
         self.name = f"/rlp{os.getpid()}_{id(self) % 100000}".encode()  # macOS: <= 31 chars
-        ptr = self.lib.rlp_create(self.name, n, 1, frame_skip, spin_us)
+        ptr = self.lib.rlp_create(self.name, n, 1, frame_skip, spin_us, client_spin_us)
         if not ptr:
             raise OSError(C.get_errno(), "rlp_create failed")
         self._ptr = ptr
