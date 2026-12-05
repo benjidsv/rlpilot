@@ -43,3 +43,13 @@ def test_sign_test():
     assert sign_test(0, 0) == 1.0
     assert sign_test(10, 10) == 1.0
     assert sign_test(20, 2) < 0.001
+
+
+def test_spots_merge_nearby_and_across_the_line():
+    from rlpilot.tracks import Track
+    length = Track.load("dijon").length
+    rows = [{"track": "dijon", "incident_s": [100.0, 180.0, 900.0]},   # 100 and 180 = one spot
+            {"track": "dijon", "incident_s": [905.0, length - 30.0]},  # 905 = 900's spot; length - 30 meets 100
+            {"track": "street-1", "incident_s": []}]
+    assert evaluate.spots(rows) == 2
+    assert evaluate.spots(rows, gap=50.0) == 4  # 100 and 180 apart, length - 30 is 130 m from 100 across the line

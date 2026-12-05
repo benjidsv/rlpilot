@@ -30,10 +30,10 @@ from typing import Callable
 import numpy as np
 
 from .client import DATA, F
-from .env import ENDS, RacingEnv
+from .env import ENDS, START_RETRIES, RacingEnv
 from .reward import LOST_CAUSES
 from .starts import KINDS, Starts
-from .tracks import TRACE_COLUMNS, Track, _prefix
+from .tracks import TRACE_COLUMNS, Track, TrackTable, _prefix
 
 SUITE = DATA / "suite-v2.csv"
 SCENARIO_DISTANCE = 500.0  # m along the track
@@ -283,8 +283,11 @@ def bot_standing(track: str) -> tuple[np.ndarray, np.ndarray]:
 LAP_CAP = 7500.0  # m: in-training laps stop here (Spring's 22 km and Longjour's 13.6 km lap would set the eval's length)
 START_AT = 200.0  # m from the grid: the standing start's delta to the bot is measured here
 FLYING_FROM = 500.0  # m from the grid: the drives' gap leaves out the standing start before this
-DRIVES = 4  # drives per track in the in-run eval: the first plain (= the old single lap), the others jittered
-JITTER = 1e-5  # action noise of the jittered drives: 1e-5 to 0.1 gave the same rates (noise ladder, 2026-11-28)
+DRIVES = 4  # drives per track in the in-run eval: drive 0 from the grid (= the old single lap), drive d from d/DRIVES of the lap
+JITTER = 0.0  # action noise of drives 1.. (was 1e-5 on 4 grid drives: they disagreed on 6.5% of track evals, 2026-12-03)
+INCIDENT_GAP = 100.0  # m: a loss of control within this distance of the last one is the same incident (a spin = contact
+                      # + backwards + far off in one go)
+SPOT = 150.0  # m: incidents of different drives of a track within this distance of each other are the same spot
 
 
 class GridLaps:
@@ -308,20 +311,46 @@ class GridLaps:
         self.goal = laps * self.length if cap is None else np.minimum(laps * self.length, cap)
         self.capped = self.goal < laps * self.length
         self.bot = {t: bot_standing(t) for t in tracks}
-
-        def grid(idx):
-            z = np.zeros(len(idx))
-            return Starts(np.zeros(len(idx), np.int64), z, z, z, z, z, z, np.zeros(len(idx), np.int64))
+        self.info = info
+        self.table = TrackTable([info[t] for t in tracks])  # row i = tracks[i] = env i
+        self.offset = 0.0  # lap fraction the current run starts from (0 = the grid)
         # the line is crossed a few metres after the grid: uncapped drives end on their last crossing, not on distance
+        self.grid_max = np.where(self.capped, self.goal, laps * self.length + 100.0)
         seconds = float(np.max(self.goal / self.length * self.bot_lap)) / 0.6 + 30
-        self.env = RacingEnv(self.tracks, episode_seconds=seconds, start_fn=grid,
-                             max_distance=np.where(self.capped, self.goal, laps * self.length + 100.0))
+        self.env = RacingEnv(self.tracks, episode_seconds=seconds, start_fn=self._starts, retry_fn=self._retry,
+                             max_distance=self.grid_max)
 
-    def run(self, policy: Policy, jitter: float = 0.0, seed: int = 0) -> list[dict]:
+    def _starts(self, idx: np.ndarray, shift: float = 0.0) -> Starts:
+        """The grid (offset 0), or a flying start offset x the lap in, on the bot's line at the bot's speed."""
+        n, z = len(idx), np.zeros(len(idx))
+        if self.offset == 0.0:
+            return Starts(np.zeros(n, np.int64), z, z, z, z, z, z, np.zeros(n, np.int64))
+        s = self.offset * self.length[idx] + shift
+        look = self.table.at(idx, s[:, None], ("bot_offset", "bot_speed"))[:, 0]
+        return Starts(np.full(n, KINDS.index("nominal"), np.int64), s, look[:, 0], z, look[:, 1], z, z,
+                      np.zeros(n, np.int64))
+
+    def _retry(self, idx: np.ndarray, attempt: int) -> Starts:
+        """A flying start that didn't launch: 30 m further on per attempt (the start's s is read back from the env)."""
+        starts = self._starts(idx, 30.0 * (attempt + 1))
+        if attempt == START_RETRIES - 1:  # as the env's own retries: the grid always launches
+            starts.kind[:], starts.speed[:], starts.lateral[:] = KINDS.index("grid"), 0.0, 0.0
+        return starts
+
+    def run(self, policy: Policy, jitter: float = 0.0, seed: int = 0, offset: float = 0.0) -> list[dict]:
         """One drive per track. jitter > 0 adds N(0, jitter) to the steer and pedal actions at every step (seeded, so
-        a drive is repeatable): far below anything that changes the driving, it only moves the rounding, so a track
-        on a knife edge (a mistake it may or may not recover from) can go either way (drives(), 2026-11-28)."""
+        a drive is repeatable). offset > 0: a flying start `offset` x the lap in (on the bot's line, at its speed),
+        driven for the same distance as from the grid (goal), so it covers road a grid drive that failed never saw;
+        its lap times aren't kept, and its pace is against the bot's fastest lap over the same road.
+        Every drive counts its incidents (a loss of control, INCIDENT_GAP m apart at least) and where they were
+        (incident_s, m from the start line)."""
         env, n, laps = self.env, len(self.tracks), self.laps
+        self.offset = float(offset)
+        flying = self.offset > 0
+        env.max_distance = self.goal.copy() if flying else self.grid_max
+        incidents: list[list[float]] = [[] for _ in range(n)]
+        last_inc = np.full(n, -np.inf)  # distance raced at the last incident
+        was_lost = np.zeros(n, bool)
         times: list[list[float]] = [[] for _ in range(n)]
         end, distance = [""] * n, np.zeros(n)
         clean_d, clean_s = np.full(n, np.nan), np.full(n, np.nan)  # at the first loss of control
@@ -347,34 +376,47 @@ class GridLaps:
                     distance[i], now[i] = e["distance"][i], e["seconds"][i]
                     if e["lost_control"][i] and np.isnan(clean_d[i]):
                         clean_d[i], clean_s[i], lost[i] = e["lost_at"][i], now[i], True
+                    if e["lost_control"][i] and not incidents[i]:  # lost on its very last step
+                        incidents[i].append(float(e["lost_s"][i]))
                 else:
                     now[i] = env.seconds()[i]
                     if env._lost[i] and np.isnan(clean_d[i]):
                         clean_d[i], clean_s[i], lost[i] = env._lost_at[i], now[i], True
-                    if raw[i, F["laps"]] > prev_laps[i] and raw[i, F["laps"]] >= 2:
+                    if not flying and raw[i, F["laps"]] > prev_laps[i] and raw[i, F["laps"]] >= 2:
                         times[i].append(float(raw[i, F["last_lap_time"]]))
                     distance[i] = env.reward.raced[i]
+                    is_lost = bool(env.reward.lost[:, i].any())
+                    if is_lost and not was_lost[i] and distance[i] - last_inc[i] >= INCIDENT_GAP:
+                        incidents[i].append(float(raw[i, F["dist_from_start"]]))
+                        last_inc[i] = distance[i]
+                    was_lost[i] = is_lost
                 prev_laps[i] = raw[i, F["laps"]]
                 for m, t_m in at.items():  # interpolated within the step
                     if np.isnan(t_m[i]) and distance[i] >= m > before_d[i]:
                         t_m[i] = before_t[i] + (now[i] - before_t[i]) * (m - before_d[i]) / (distance[i] - before_d[i])
-                if len(times[i]) >= laps or done:
+                if (not flying and len(times[i]) >= laps) or done:
                     active[i] = False
-                    end[i] = "laps_done" if len(times[i]) >= laps else ENDS[info["episode_end"]["end"][i]]
+                    end[i] = "laps_done" if not flying and len(times[i]) >= laps else ENDS[info["episode_end"]["end"][i]]
                     if np.isnan(clean_d[i]):  # never lost control
                         clean_d[i], clean_s[i] = distance[i], now[i]
         out = []
         for i, t in enumerate(self.tracks):
-            bot_s = float(np.interp(max(clean_d[i], 0.0), *self.bot[t]))
+            s0 = self.offset * self.length[i]
+            def between(a: float, d: float, tr=self.info[t], length=self.length[i]) -> float:
+                """the bot's fastest lap from s0 + a for d m (whole laps added: bot_time_between wraps at one lap)"""
+                return float(d // length * tr.bot_lap + tr.bot_time_between(np.array([s0 + a]), d % length)[0])
+            bot_s = between(0.0, max(clean_d[i], 0.0)) if flying else float(np.interp(max(clean_d[i], 0.0), *self.bot[t]))
             # the start (car and bot seconds to START_AT m) and the flying part of the clean stretch (FLYING_FROM m
-            # to the first loss of control), if the car got there before losing control; else nan
-            start = clean_d[i] >= START_AT
+            # to the first loss of control), if the car got there before losing control; else nan. A flying start
+            # has no standing start; its bot is the fastest lap over the same road
+            start = clean_d[i] >= START_AT and not flying
             fly = clean_d[i] > FLYING_FROM
             timing = {
                 "start_seconds": float(at[START_AT][i]) if start else float("nan"),
                 "bot_start_seconds": float(np.interp(START_AT, *self.bot[t])) if start else float("nan"),
                 "flying_seconds": float(clean_s[i] - at[FLYING_FROM][i]) if fly else float("nan"),
-                "bot_flying_seconds": bot_s - float(np.interp(FLYING_FROM, *self.bot[t])) if fly else float("nan"),
+                "bot_flying_seconds": (between(FLYING_FROM, clean_d[i] - FLYING_FROM) if flying else
+                                       bot_s - float(np.interp(FLYING_FROM, *self.bot[t]))) if fly else float("nan"),
             }
             out.append({"track": t, "end": end[i], "laps": len(times[i]), "lap_times": times[i],
                         "bot_lap": float(self.bot_lap[i]), "goal": float(self.goal[i]),
@@ -384,7 +426,9 @@ class GridLaps:
                         "completion": float(min(1.0, max(distance[i], 0.0) / self.goal[i])),
                         "clean": float(min(1.0, max(clean_d[i], 0.0) / self.goal[i])),
                         "pace": bot_s / clean_s[i] if clean_s[i] > 0 else float("nan"),
-                        "lost": bool(lost[i]), **timing})
+                        "lost": bool(lost[i]), **timing, "offset": self.offset, "start_s": float(s0),
+                        "incidents": len(incidents[i]), "incident_s": incidents[i]})
+        self.offset = 0.0
         return out
 
     def close(self) -> None:
@@ -392,13 +436,30 @@ class GridLaps:
 
 
 def drives(g: GridLaps, policy: Policy, k: int = DRIVES, jitter: float = JITTER) -> list[dict]:
-    """k drives per track on g: drive 0 plain (the same as g.run(policy)), drives 1..k-1 with jitter (seed = the
-    drive). One drive per track is a coin flip on the tracks where a mistake may or may not be recovered from (8 of
-    41 for the 100M run: nordschleife 3 of 8 drives, 2026-11-28); k of them give a rate. Rows get a "drive" column."""
+    """k drives per track on g: drive 0 from the grid (the same as g.run(policy)), drive d a flying start d/k of the
+    lap in, over the same distance (jitter on drives 1.., seed = the drive). Repeating the grid drive with tiny noise
+    gave the same result 93.5% of the time (2026-12-03): the car fails at the same corner every time, and never sees
+    the road after it. Offsets drive that road, and approach every corner from somewhere else. Rows get "drive"."""
     rows = []
     for d in range(k):
-        rows += [r | {"drive": d} for r in g.run(policy, jitter if d else 0.0, seed=d)]
+        rows += [r | {"drive": d} for r in g.run(policy, jitter if d else 0.0, seed=d, offset=d / k)]
     return rows
+
+
+def spots(rows: list[dict], gap: float = SPOT) -> int:
+    """Distinct places where control was lost: every incident of every drive, per track, merged within `gap` m along
+    the lap (wrapping at the line)."""
+    n = 0
+    for t in {r["track"] for r in rows}:
+        xs = sorted(x for r in rows if r["track"] == t for x in r.get("incident_s", []))
+        if not xs:
+            continue
+        length = Track.load(t).length
+        groups = 1 + sum(b - a > gap for a, b in zip(xs, xs[1:]))
+        if groups > 1 and xs[0] + length - xs[-1] <= gap:  # the first and last group meet across the line
+            groups -= 1
+        n += groups
+    return n
 
 
 def summarize_drives(rows: list[dict], split_of: dict[str, str], name: str = "drives") -> dict[str, float]:
@@ -410,18 +471,30 @@ def summarize_drives(rows: list[dict], split_of: dict[str, str], name: str = "dr
     - finish_rate: share of drives that went the whole way, recovered or not.
     - completion: mean share of the way driven.
     - start_delta: seconds behind the bot at START_AT m from the grid (+ = slower), median over the drives that got
-      there in control."""
+      there in control.
+    - gap counts the grid drives only (vs the bot's race, as before); gap_flying the flying starts (vs its fastest lap).
+    - losses_100km: incidents (losses of control, INCIDENT_GAP m apart) per 100 km driven, every drive: a count, so
+      it moves when one corner of a track is fixed, where clean_rate needs the whole track.
+    - spots: distinct places where control was lost (spots()), every drive. Caveat: a drive that fails early sees fewer."""
     m: dict[str, float] = {}
     for split in sorted({split_of[r["track"]] for r in rows}):
         sp = [r for r in rows if split_of[r["track"]] == split]
         whole = [r["end"] in ("laps_done", "distance") for r in sp]
-        fly = [r for r in sp if np.isfinite(r["flying_seconds"])]
-        car, bot = sum(r["flying_seconds"] for r in fly), sum(r["bot_flying_seconds"] for r in fly)
-        m[f"{split}/{name}/gap"] = 100 * (1 - car / bot) if bot > 0 else float("nan")
+        for key, sel in (("gap", [r for r in sp if not r.get("offset", 0.0)]),
+                         ("gap_flying", [r for r in sp if r.get("offset", 0.0)])):
+            fly = [r for r in sel if np.isfinite(r["flying_seconds"])]
+            car, bot = sum(r["flying_seconds"] for r in fly), sum(r["bot_flying_seconds"] for r in fly)
+            if sel or key == "gap":
+                m[f"{split}/{name}/{key}"] = 100 * (1 - car / bot) if bot > 0 else float("nan")
+        km = sum(max(r["distance"], 0.0) for r in sp) / 1000
+        if "incidents" in sp[0]:
+            m[f"{split}/{name}/losses_100km"] = 100 * sum(r["incidents"] for r in sp) / km if km > 0 else float("nan")
+            m[f"{split}/{name}/spots"] = float(spots(sp))
         m[f"{split}/{name}/clean_rate"] = float(np.mean([w and not r["lost"] for w, r in zip(whole, sp)]))
         m[f"{split}/{name}/finish_rate"] = float(np.mean(whole))
         m[f"{split}/{name}/completion"] = float(np.mean([r["completion"] for r in sp]))
-        st = [r["start_seconds"] - r["bot_start_seconds"] for r in sp if np.isfinite(r["start_seconds"])]
+        st = [r["start_seconds"] - r["bot_start_seconds"] for r in sp if np.isfinite(r["start_seconds"])
+              and not r.get("offset", 0.0)]
         m[f"{split}/{name}/start_delta"] = float(np.median(st)) if st else float("nan")
     return m
 
@@ -455,5 +528,6 @@ def summarize_laps(rows: list[dict], split_of: dict[str, str], name: str = "lap"
 def write_laps(rows: list[dict], path: Path) -> None:
     """GridLaps rows -> CSV (lap times space-separated)."""
     write_results([{k: (" ".join(f"{x:.3f}" for x in v) if k == "lap_times" else
+                        " ".join(f"{x:.0f}" for x in v) if k == "incident_s" else
                         _r(v, 4) if isinstance(v, float) else v) for k, v in r.items()} for r in rows], path)
 
