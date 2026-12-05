@@ -36,32 +36,50 @@ from .client import F
 from .controls import SHIFT_COOLDOWN, TOP_GEAR, Controls
 from .tracks import TrackTable
 
-POINTS = np.array([-20, -10, -5, -2, 0, 2, 5, 10, 15, 20, 30, 40, 55, 70, 90, 115, 145, 180, 220, 260, 300],
-                  np.float64)  # m along the centreline from the car
+BASE_POINTS = np.array([-20, -10, -5, -2, 0, 2, 5, 10, 15, 20, 30, 40, 55, 70, 90, 115, 145, 180, 220, 260, 300],
+                       np.float64)  # m along the centreline from the car
+POINTS = BASE_POINTS
 GEARS = (-1,) + tuple(range(1, TOP_GEAR + 1))
 
-_BASE_NAMES = (
+_CAR_NAMES = (
     ["speed_x / 50", "speed_y / 10", "yaw_rate / 2", "accel_x / 10", "accel_y / 10", "accel_z / 10"]  # car frame
     + ["angle / pi", "to_middle / half width"]  # heading to the road (+ = road points left), offset (+ = left)
     + ["rpm / redline", "rpm_up / redline", "rpm_down / redline"]
     + [f"gear {g}" for g in ("R",) + GEARS[1:]] + ["shift cooldown / max"]
     + ["steer command", "pedal"]  # the controls applied at the previous step
-    + [f"{side} {xy} @{d:g}m" for side in ("left", "right") for xy in ("x / 100", "y / 50") for d in POINTS]
 )
+CAR_DIM = len(_CAR_NAMES)  # the car's inputs come first; then the points, channel by channel ([C, len(POINTS)])
+
+
+def _point_names(points, height):
+    names = [f"{side} {xy} @{d:g}m" for side in ("left", "right") for xy in ("x / 100", "y / 50") for d in points]
+    return names + {"none": [], "centre": [f"height @{d:g}m / 10" for d in points],
+                    "edges": [f"{side} height @{d:g}m / 10" for side in ("left", "right") for d in points]}[height]
+
+
 HEIGHTS = ("none", "centre", "edges")
 HEIGHT = "none"
-NAMES, DIM, FIXED = _BASE_NAMES, len(_BASE_NAMES), np.zeros(len(_BASE_NAMES), bool)
+NAMES = _CAR_NAMES + _point_names(POINTS, HEIGHT)
+DIM, FIXED = len(NAMES), np.zeros(len(NAMES), bool)
+CHANNELS = 4  # per point: left x, left y, right x, right y (+ 1 or 2 heights)
 
 
-def configure(height: str = "none", fixed_gears: bool = False) -> None:
-    """Set the optional inputs (before making envs or a policy): NAMES, DIM and FIXED follow. fixed_gears: the gear
-    one-hots and the shift cooldown skip the running normalization."""
-    global HEIGHT, NAMES, DIM, FIXED
+def configure(height: str = "none", fixed_gears: bool = False, step: float = 0.0) -> None:
+    """Set the optional inputs (before making envs or a policy): NAMES, DIM, FIXED, POINTS, CHANNELS follow.
+    fixed_gears: the gear one-hots and the shift cooldown skip the running normalization. step: 0 = the 21 BASE_POINTS
+    (dense near the car); > 0 = evenly spaced points every step m from -20 to 300 m (train.py --lookahead-step, for
+    the conv encoder: a conv wants an even grid; 5 m = 65 points)."""
+    global HEIGHT, NAMES, DIM, FIXED, POINTS, CHANNELS
     if height not in HEIGHTS:
         raise ValueError(f"height: one of {HEIGHTS}, not {height!r}")
-    extra = {"none": [], "centre": [f"height @{d:g}m / 10" for d in POINTS],
-             "edges": [f"{side} height @{d:g}m / 10" for side in ("left", "right") for d in POINTS]}[height]
-    HEIGHT, NAMES = height, _BASE_NAMES + extra
+    if step > 0:
+        if 20 % step:
+            raise ValueError(f"lookahead step {step}: must divide 20 (the grid must contain the car's own point)")
+        POINTS = np.arange(-20.0, 300.0 + 1e-6, step)
+    else:
+        POINTS = BASE_POINTS
+    HEIGHT, NAMES = height, _CAR_NAMES + _point_names(POINTS, height)
+    CHANNELS = 4 + {"none": 0, "centre": 1, "edges": 2}[height]
     DIM = len(NAMES)
     FIXED = np.array([fixed_gears and (n.startswith("gear ") or n.startswith("shift cooldown")) for n in NAMES], bool)
 

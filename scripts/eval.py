@@ -81,14 +81,15 @@ class Driver:
 def load_agent(path: Path):
     """The checkpoint's agent, its input normalization (raw observations -> what the agent takes), and the checkpoint."""
     ckpt = torch.load(path, weights_only=False)
-    obs.configure(ckpt["args"].get("obs_height", "none"))  # the inputs it was trained with
+    obs.configure(ckpt["args"].get("obs_height", "none"), step=ckpt["args"].get("lookahead_step", 0.0))  # its inputs
     controls.configure(ckpt["args"].get("gearbox", "manual"), ckpt["args"].get("auto_upshift", 0.92))  # who shifted
     space = types.SimpleNamespace(single_observation_space=gym.spaces.Box(-np.inf, np.inf, (obs.DIM,), np.float32))
     agent = Agent(space, ckpt["args"]["hidden"], activation=ckpt["args"].get("activation", "tanh"),
                   learned_std=ckpt["args"].get("learned_std", False),
                   pedal_std_floor=ckpt["args"].get("pedal_std_floor", 0.0),
                   steer_std_floor=ckpt["args"].get("steer_std_floor", 0.0),
-                  std_max=ckpt["args"].get("std_max", 0.0))
+                  std_max=ckpt["args"].get("std_max", 0.0), encoder=ckpt["args"].get("encoder", "mlp"),
+                  conv_width=ckpt["args"].get("conv_width", 32), conv_out=ckpt["args"].get("conv_out", 128))
     agent.load_state_dict(ckpt["agent"])
     agent.eval()
     mean, std = ckpt["obs_mean"], np.sqrt(ckpt["obs_var"] + ckpt["epsilon"])

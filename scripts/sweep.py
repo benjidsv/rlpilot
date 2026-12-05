@@ -642,6 +642,11 @@ VARIANTS |= {
     # spot picking: remember 128 (was 32), a scrape weighs 0.25 vs 1 for a spin / an off (uniform over entries already
     # weighs a corner by how often it fails; this weighs by how badly)
     "m3-sev": VARIANTS[M3] | {"mistake-memory": 128, "mistake-scrape-weight": 0.25},
+    # pace recovery 2: the same decay over 40M (run with --steps 40000000)
+    "m3-40m": VARIANTS[M3] | {"anneal-timesteps": 40_000_000},
+    # the 1D conv over the lookahead points (train.PointEncoder): on today's 21 points, then 65 points every 5 m
+    "m3-conv": VARIANTS[M3] | {"encoder": "conv"},
+    "m3-conv5": VARIANTS[M3] | {"encoder": "conv", "lookahead-step": 5.0},
 }
 
 

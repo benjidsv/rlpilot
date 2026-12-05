@@ -101,6 +101,17 @@ class Args:
     anneal-timesteps. 0 = linear from the start (CleanRL's). Old runs: decay over the whole run vs only its end"""
     activation: str = "tanh"
     """activation of the hidden layers: tanh (CleanRL) or relu"""
+    encoder: str = "mlp"
+    """how the actor and the critic read the lookahead points: "mlp" (flat, with everything else) or "conv" (a 1D
+    conv along the points, per channel = left / right edge x / y and the heights, its features joined with the car's
+    inputs before the MLP; PointEncoder). 2026-12-05: more points collapsed the MLP before, a conv may take them"""
+    conv_width: int = 32
+    """--encoder conv: filters per conv layer"""
+    conv_out: int = 128
+    """--encoder conv: features the point encoder hands to the MLP"""
+    lookahead_step: float = 0.0
+    """lookahead points: 0 = the 21 base points (dense near the car), > 0 = every step m from -20 to 300 m (5 = 65
+    points; obs.configure). Saved in checkpoints"""
     first_gain: float = float(np.sqrt(2))
     """orthogonal-init gain of the first layer of the actor and the critic (CleanRL: sqrt 2). With many correlated
     inputs, sqrt 2 starts tanh units saturated: 273 inputs gave a pre-activation std of 1.2, 16% of units past 0.95"""
@@ -378,6 +389,44 @@ def layer_init(layer, std=None, bias_const=0.0):
     return layer
 
 
+class Conv1dMM(nn.Conv1d):
+    """rlpilot: nn.Conv1d computed as unfold + one matmul. Same parameters and results; on the Mac's CPU torch's own
+    conv1d took 690 ms for a [1536, 4, 65] minibatch forward + backward, this 45 ms (2026-12-05)."""
+
+    def forward(self, x):
+        n, k, s = len(x), self.kernel_size[0], self.stride[0]
+        u = nn.functional.pad(x, (self.padding[0], self.padding[0])).unfold(2, k, s)  # [n, C, L', k]
+        out_len = u.shape[2]
+        u = u.permute(0, 2, 1, 3).reshape(n * out_len, -1)  # [n L', C k]
+        y = u @ self.weight.reshape(self.out_channels, -1).T + self.bias
+        return y.reshape(n, out_len, self.out_channels).permute(0, 2, 1)
+
+
+class PointEncoder(nn.Module):
+    """rlpilot (--encoder conv): the car's inputs pass through; the lookahead points ([channels, points], obs.py's
+    layout after the car's CAR_DIM inputs) go through 3 conv layers along the points (kernel 5, the last two stride 2)
+    and a linear layer to `out` features. out_dim = car inputs + out. The same filters read every stretch of road, so
+    more points add length to the strip, not weights to the first layer."""
+
+    def __init__(self, car_dim, channels, n_points, act, width=32, out=128, first_gain=np.sqrt(2)):
+        super().__init__()
+        self.car_dim, self.channels, self.n_points = car_dim, channels, n_points
+        self.conv = nn.Sequential(
+            layer_init(Conv1dMM(channels, width, 5, padding=2), std=first_gain), act(),
+            layer_init(Conv1dMM(width, width, 5, stride=2, padding=2)), act(),
+            layer_init(Conv1dMM(width, width, 5, stride=2, padding=2)), act(),
+            nn.Flatten(),
+        )
+        with torch.no_grad():
+            flat = self.conv(torch.zeros(1, channels, n_points)).shape[1]
+        self.head = nn.Sequential(layer_init(nn.Linear(flat, out)), act())
+        self.out_dim = car_dim + out
+
+    def forward(self, x):
+        car, pts = x[:, : self.car_dim], x[:, self.car_dim:].reshape(-1, self.channels, self.n_points)
+        return torch.cat([car, self.head(self.conv(pts))], 1)
+
+
 LOGSTD_MIN, LOGSTD_MAX = -3.5, 0.5  # rlpilot: a learned std stays in [0.03, 1.65]
 LOGSTD_BIAS = float(np.log(-LOGSTD_MIN / LOGSTD_MAX))  # rlpilot: sigmoid(bias) = 3.5 / 4, so the std starts at 1
 
@@ -400,13 +449,24 @@ class Agent(nn.Module):
     # sum of the two, and so is the entropy.
     def __init__(
         self, envs, hidden=64, hold_bias=0.0, activation="tanh", first_gain=np.sqrt(2), learned_std=False,
-        pedal_std_floor=0.0, steer_std_floor=0.0, std_max=0.0,
+        pedal_std_floor=0.0, steer_std_floor=0.0, std_max=0.0, encoder="mlp", conv_width=32, conv_out=128,
     ):  # rlpilot: activation, first_gain, learned_std and the std floors are our arguments (see Args)
         super().__init__()
         n_obs = np.array(envs.single_observation_space.shape).prod()
         act = {"tanh": nn.Tanh, "relu": nn.ReLU}[activation]
+        # rlpilot: --encoder conv puts a PointEncoder in front of the critic's and the actor's MLPs (one each)
+        if encoder == "conv":
+            enc = lambda: PointEncoder(observation.CAR_DIM, observation.CHANNELS, len(observation.POINTS), act,  # noqa: E731
+                                       conv_width, conv_out, first_gain)
+            critic_enc, actor_enc = enc(), enc()
+            front = lambda e: [e, layer_init(nn.Linear(e.out_dim, hidden))]  # noqa: E731
+        elif encoder == "mlp":
+            front = lambda e: [layer_init(nn.Linear(n_obs, hidden), std=first_gain)]  # noqa: E731
+            critic_enc = actor_enc = None
+        else:
+            raise ValueError(f"encoder: mlp or conv, not {encoder!r}")
         self.critic = nn.Sequential(
-            layer_init(nn.Linear(n_obs, hidden), std=first_gain),
+            *front(critic_enc),
             act(),
             layer_init(nn.Linear(hidden, hidden)),
             act(),
@@ -414,7 +474,7 @@ class Agent(nn.Module):
         )
         self.actor_body = (
             nn.Sequential(  # rlpilot: was actor_mean, without its output layer
-                layer_init(nn.Linear(n_obs, hidden), std=first_gain),
+                *front(actor_enc),
                 act(),
                 layer_init(nn.Linear(hidden, hidden)),
                 act(),
@@ -805,7 +865,7 @@ def run_eval(
 
 if __name__ == "__main__":
     args = tyro.cli(Args)
-    observation.configure(args.obs_height, args.fixed_gear_inputs)  # rlpilot: before any env or policy is made
+    observation.configure(args.obs_height, args.fixed_gear_inputs, args.lookahead_step)  # rlpilot: before any env or policy
     controls.configure(args.gearbox, args.auto_upshift)  # rlpilot
     args.batch_size = int(args.num_envs * args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
@@ -844,7 +904,8 @@ if __name__ == "__main__":
     envs, norm = make_env(args)  # rlpilot
 
     agent = Agent(envs, args.hidden, args.hold_bias, args.activation, args.first_gain, args.learned_std,
-                  args.pedal_std_floor, args.steer_std_floor, args.std_max)  # rlpilot: hidden width, hold bias; CPU
+                  args.pedal_std_floor, args.steer_std_floor, args.std_max, args.encoder, args.conv_width,
+                  args.conv_out)  # rlpilot: hidden width, hold bias, encoder; CPU
     learner = agent if device == cpu else copy.deepcopy(agent).to(device)  # rlpilot
     # rlpilot: fused Adam on CUDA (one kernel for every parameter instead of a dozen per tensor)
     use_graph = device.type == "cuda" and args.cuda_graph  # rlpilot
