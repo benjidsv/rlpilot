@@ -270,3 +270,36 @@ luck too.**
 - **Time to reach and the far points: nothing.**
 - Lesson: 6 seeds misled twice in a row (heights' losses, the combination's pace, both p < 0.1 at 6 and gone at 12).
   Effects under ~15% need 12+ seeds a side.
+
+## 4. Next round: build (2026-12-07)
+
+User decisions after the observation round:
+- **The heights join the baseline**: `hb` = `obs-rms-height` (m3 + conv + privileged critic + heights and banking,
+  running normalization; 12 seeds already).
+- Next, each alone against hb: time-lost start weighting and an attention encoder first, then the road-aligned frame
+  and the mirror. No per-corner metrics (user: watch the replays). The 100M check waits until these are tested.
+- Reach: the network has the speed and each point's place, so s / v is something it can compute; and the even 5 m
+  grid (conv5) did as well as the uneven one, so the spacing wasn't what held it back.
+
+Built (all off by default; old checkpoints load unchanged):
+- **Time-lost starts** (`--slow-share`, env.py `slow_weights`): per 25 m stretch of every training track, the
+  policy's seconds through it against the bot's for the same metres (in-control driving only: no loss yet this
+  episode, past its first 150 m, not crashed or disturbed starts), decayed with a half-life of 20k env steps (~1M agent
+  steps). A stretch weighs max(car - R x bot, 0), R = the track's car / bot ratio: where the policy does worse than its
+  own pace on that track (it's faster than the bot on most of the road). A share of the starts (not grid, not already
+  mistake starts) goes 50-250 m before a stretch picked by weight. Logged as `4_driving/slow_start_share`.
+- **Attention encoder** (`--encoder attention`, train.PointAttention): each point a token (its channels + its
+  distance / 100, plus a learned embedding of its place), the car's inputs one more token, 2 pre-LayerNorm transformer
+  layers (width 32, 4 heads), then the point tokens flattened to 128 features (as the conv's head) and the car token.
+- **Road-aligned frame** (`--road-frame road`, obs.py): the road points from the car's position, x along the
+  centreline's direction at the car (from 2 m behind to 2 m ahead). Test: the road inputs don't change with the car's
+  heading.
+- **Mirror** (`--mirror`, train.Agent): obs.mirror_map gives the mirror image of every input (swap the sides, flip
+  the lateral signs: edges' y, banking, lateral speed / acceleration, yaw rate, heading, offset, steering; the critic's
+  wheels left / right, side slip, the bot's line, the runoffs). Policy mean = average of f(s) and the mirror of
+  f(mirror(s)), std / shift / value = plain averages; the running normalization is fed both images, so its statistics
+  are symmetric and the mirror holds after it. Tests: exact equivariance for the mlp, conv and attention encoders.
+  Doubles the network's work.
+- Sweep variants: `hb-slow03`, `hb-attn`, `hb-frame`, `hb-mirror`. Smoke on the Mac (150k steps, all four at once):
+  trains, checkpoints load in eval.py. Mac CPU: 1.0k steps/s with attention + mirror (the update 80% of it); the
+  desktop's speed is still to measure.
