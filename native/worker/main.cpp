@@ -135,6 +135,17 @@ void writeObs(uint32_t k)
     o[RLP_F_ACCEL_Y] = car->_accel_y;
     o[RLP_F_ACCEL_Z] = car->_accel_z;
     o[RLP_F_TRACK_LENGTH] = H.engine->inData()->track->length;
+    for (int i = 0; i < 4; i++) { // protocol 10: the tyre model's state (privileged: the critic's inputs only)
+        tTrackSeg *ws = car->_wheelSeg(i);
+        float kf = (ws && ws->surface) ? ws->surface->kFriction : 1.0f;
+        o[RLP_F_WHEEL_SLIP0 + i] = car->_wheelSlipNorm(i);
+        o[RLP_F_WHEEL_SLIP_OPT0 + i] = car->_wheelSlipOpt(i);
+        o[RLP_F_WHEEL_SLIP_SIDE0 + i] = car->_wheelSlipSide(i);
+        o[RLP_F_WHEEL_SLIP_LONG0 + i] = car->_wheelSlipAccel(i);
+        o[RLP_F_WHEEL_LOAD0 + i] = car->_wheelFz(i);
+        o[RLP_F_WHEEL_FORCE0 + i] = sqrtf(car->_wheelFx(i) * car->_wheelFx(i) + car->_wheelFy(i) * car->_wheelFy(i));
+        o[RLP_F_WHEEL_MU0 + i] = car->_tyreEffMu(i) * kf;
+    }
 }
 
 void publish()

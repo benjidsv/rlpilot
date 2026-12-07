@@ -26,6 +26,34 @@ the noise of near-constant inputs). Off by default. `configure(fixed_gears=True)
 mask is saved in checkpoints as `obs_fixed`): the gear one-hots and the shift cooldown pass through as 0 / 1. Under the
 running normalization a gear the car rarely uses reads as a huge input when it engages (2026-11-24, baseline s1 at 10M:
 5th +7.2 sd, 6th +7.7, R +13.3 and clipped to 10, against +0.6 for 3rd): a jump at the very upshifts the car avoids.
+
+Optional, `configure(history=(1, 3, 7, 15))` (train.py --obs-history, 2026-12-05): a short memory as inputs. The car's
+dynamic inputs (HISTORY_SOURCES: its motion, heading, offset, and the controls it applied) as they were that many
+steps ago (a step is ~0.04 s: (1, 3, 7, 15) reach back ~0.6 s), right after the car's own inputs. At an episode's
+start the past is filled with its first state (the env keeps the history: RacingEnv). CAR_DIM counts them in.
+
+Optional, `configure(far=(350, 400, 450, 500))` (train.py --lookahead-far, 2026-12-06): more points beyond 300 m,
+after the base ones. The longest braking zones (longjour 278 -> 85 km/h) need ~340-390 m at the car's 10-12 m/s2, plus
+1.5 s to see the corner (docs/training-notes-2.md).
+
+Optional, `configure(road_scale="fixed")` (train.py --road-scale fixed, 2026-12-06): every road channel at a fixed
+scale and outside the running normalization (FIXED): a point's x and y divided by ROAD_K(s) = 5 m + |s| / 2, the same
+for both, so rotations and mirrors still apply. That spread is what the running normalization gave the points (5 m
+near the car, ~0.45 s further), measured on conv-priv s1-6; values stay ~1 at every point, precise near the car,
+close to a bearing far out. "rms" (default): x / 100, y / 50, then the running normalization per input.
+
+Optional, `configure(height="bank")` (2026-12-06): 2 channels, the centreline's height against the road's at the car
+and the banking (left edge's height - right's). Fixed scale: 16 dz / ROAD_K(s) (a slope: spread ~0.8-1, p99 ~3) and
+banking / 0.5 m (spread 0.9, p99 4); with "rms": dz / 10 and banking / 1 m.
+
+Optional, `configure(reach=True)` (train.py --obs-reach, 2026-12-06): 1 channel, the time to reach each point at
+today's speed, s / max(speed, 5 m/s). Fixed scale: clipped to [-4, 20] s, / 5.
+
+Optional, `configure(privileged=True)` (train.py --critic-privileged, 2026-12-05): inputs the critic sees and the
+policy doesn't, appended last (the actor reads the first ACTOR_DIM): what a driver only senses roughly. Per wheel:
+the slip against the tyre's peak slip, the sideways and longitudinal slip speeds, the load, the share of the
+available grip in use, the grip (mu x surface). The car's damage, wheels off, vertical speed. Ahead of the car (at
+PRIV_POINTS): the bot's speed and line, the runoff width each side. Needs protocol 10 (the tyre fields).
 """
 
 from __future__ import annotations
@@ -48,44 +76,100 @@ _CAR_NAMES = (
     + [f"gear {g}" for g in ("R",) + GEARS[1:]] + ["shift cooldown / max"]
     + ["steer command", "pedal"]  # the controls applied at the previous step
 )
-CAR_DIM = len(_CAR_NAMES)  # the car's inputs come first; then the points, channel by channel ([C, len(POINTS)])
+CAR_BASE = len(_CAR_NAMES)
+HISTORY_SOURCES = ("speed_x / 50", "speed_y / 10", "yaw_rate / 2", "accel_x / 10", "accel_y / 10", "accel_z / 10",
+                   "angle / pi", "to_middle / half width", "steer command", "pedal")
+HIST_IDX = np.array([_CAR_NAMES.index(n) for n in HISTORY_SOURCES])  # their columns in the car's inputs
+HISTORY: tuple[int, ...] = ()  # steps back (configure(history=...)); () = none
+PRIVILEGED = False
+PRIV_POINTS = np.array([0.0, 20, 50, 100, 150, 250])  # m along the centreline: the privileged look ahead
+WHEELS = ("FR", "FL", "RR", "RL")
+_PRIV_NAMES = ([f"{w} {k}" for k in ("slip / peak slip", "side slip / 10", "long slip / 10", "load / 5000",
+                                       "grip used", "mu / 2") for w in WHEELS]
+               + ["damage / 1000", "wheels off / 4", "speed_z / 10"]
+               + [f"{k} @{d:g}m" for k in ("bot speed / 50", "bot offset / 10", "runoff left / 20",
+                                           "runoff right / 20") for d in PRIV_POINTS])
+PRIV_DIM = 0
+CAR_DIM = len(_CAR_NAMES)  # the car's inputs (and their history) come first; then the points, channel by channel
 
 
-def _point_names(points, height):
-    names = [f"{side} {xy} @{d:g}m" for side in ("left", "right") for xy in ("x / 100", "y / 50") for d in points]
-    return names + {"none": [], "centre": [f"height @{d:g}m / 10" for d in points],
-                    "edges": [f"{side} height @{d:g}m / 10" for side in ("left", "right") for d in points]}[height]
+def _point_names(points, height, fixed=False, reach=False):
+    xy = ("x / k", "y / k") if fixed else ("x / 100", "y / 50")
+    names = [f"{side} {c} @{d:g}m" for side in ("left", "right") for c in xy for d in points]
+    names += {"none": [], "centre": [f"height @{d:g}m / 10" for d in points],
+              "edges": [f"{side} height @{d:g}m / 10" for side in ("left", "right") for d in points],
+              "bank": [f"height @{d:g}m {'16 / k' if fixed else '/ 10'}" for d in points]
+              + [f"banking @{d:g}m {'/ 0.5' if fixed else '/ 1'}" for d in points]}[height]
+    return names + ([f"time to reach @{d:g}m {'/ 5' if fixed else '(s)'}" for d in points] if reach else [])
 
 
-HEIGHTS = ("none", "centre", "edges")
+HEIGHTS = ("none", "centre", "edges", "bank")
 HEIGHT = "none"
+ROAD_SCALES = ("rms", "fixed")
+ROAD_SCALE = "rms"
+REACH = False
+BASE_CHANNELS = 4  # left x, left y, right x, right y: the channels every conv has (the encoder zero-inits the others)
+
+
+def road_k(points):
+    """the fixed scale of a point's x and y (m): 5 m + |s| / 2 (road_scale "fixed")"""
+    return 5.0 + 0.5 * np.abs(points)
 NAMES = _CAR_NAMES + _point_names(POINTS, HEIGHT)
 DIM, FIXED = len(NAMES), np.zeros(len(NAMES), bool)
+ACTOR_DIM = DIM  # the policy's inputs: the first ACTOR_DIM (the rest, PRIV_DIM, are the critic's)
 CHANNELS = 4  # per point: left x, left y, right x, right y (+ 1 or 2 heights)
 
 
-def configure(height: str = "none", fixed_gears: bool = False, step: float = 0.0) -> None:
-    """Set the optional inputs (before making envs or a policy): NAMES, DIM, FIXED, POINTS, CHANNELS follow.
-    fixed_gears: the gear one-hots and the shift cooldown skip the running normalization. step: 0 = the 21 BASE_POINTS
-    (dense near the car); > 0 = evenly spaced points every step m from -20 to 300 m (train.py --lookahead-step, for
-    the conv encoder: a conv wants an even grid; 5 m = 65 points)."""
-    global HEIGHT, NAMES, DIM, FIXED, POINTS, CHANNELS
+def _history_names(history) -> list[str]:
+    return [f"{n} @-{k}" for k in history for n in HISTORY_SOURCES]
+
+
+def configure(height: str = "none", fixed_gears: bool = False, step: float = 0.0, history=(),
+              privileged: bool = False, far=(), road_scale: str = "rms", reach: bool = False) -> None:
+    """Set the optional inputs (before making envs or a policy): NAMES, DIM, FIXED, POINTS, CHANNELS, CAR_DIM,
+    ACTOR_DIM, PRIV_DIM follow. fixed_gears: the gear one-hots and the shift cooldown skip the running normalization.
+    step: 0 = the 21 BASE_POINTS (dense near the car); > 0 = evenly spaced points every step m from -20 to 300 m
+    (train.py --lookahead-step, for the conv encoder: a conv wants an even grid; 5 m = 65 points). history: steps back
+    of the car's dynamic inputs (module docstring). privileged: the critic's extra inputs, last. far: more points
+    beyond 300 m. road_scale: "rms" or "fixed". reach: the time-to-reach channel (module docstring)."""
+    global HEIGHT, NAMES, DIM, FIXED, POINTS, CHANNELS, HISTORY, PRIVILEGED, CAR_DIM, ACTOR_DIM, PRIV_DIM, ROAD_SCALE
+    global REACH
+    history = tuple(int(k) for k in history)
+    if any(k < 1 for k in history) or list(history) != sorted(set(history)):
+        raise ValueError(f"history: increasing steps back >= 1, not {history}")
+    HISTORY, PRIVILEGED = history, bool(privileged)
     if height not in HEIGHTS:
         raise ValueError(f"height: one of {HEIGHTS}, not {height!r}")
+    if road_scale not in ROAD_SCALES:
+        raise ValueError(f"road_scale: one of {ROAD_SCALES}, not {road_scale!r}")
+    far = np.array(sorted(float(d) for d in far), np.float64)
+    if len(far) and far[0] <= 300:
+        raise ValueError(f"far points: beyond 300 m, not {far.tolist()}")
+    ROAD_SCALE, REACH = road_scale, bool(reach)
     if step > 0:
         if 20 % step:
             raise ValueError(f"lookahead step {step}: must divide 20 (the grid must contain the car's own point)")
         POINTS = np.arange(-20.0, 300.0 + 1e-6, step)
     else:
         POINTS = BASE_POINTS
-    HEIGHT, NAMES = height, _CAR_NAMES + _point_names(POINTS, height)
-    CHANNELS = 4 + {"none": 0, "centre": 1, "edges": 2}[height]
+    POINTS = np.concatenate([POINTS, far])
+    HEIGHT = height
+    NAMES = _CAR_NAMES + _history_names(HISTORY) + _point_names(POINTS, height, road_scale == "fixed", REACH)
+    CAR_DIM = CAR_BASE + len(HISTORY) * len(HIST_IDX)
+    CHANNELS = BASE_CHANNELS + {"none": 0, "centre": 1, "edges": 2, "bank": 2}[height] + int(REACH)
+    ACTOR_DIM = len(NAMES)
+    PRIV_DIM = len(_PRIV_NAMES) if PRIVILEGED else 0
+    NAMES = NAMES + (_PRIV_NAMES if PRIVILEGED else [])
     DIM = len(NAMES)
     FIXED = np.array([fixed_gears and (n.startswith("gear ") or n.startswith("shift cooldown")) for n in NAMES], bool)
+    if road_scale == "fixed":  # the road channels: after the car's inputs, before the critic's
+        FIXED[CAR_DIM:ACTOR_DIM] = True
 
 
-def observe(raw: np.ndarray, track: np.ndarray, controls: Controls, table: TrackTable) -> np.ndarray:
-    """raw [n, OBS_DIM] (shm rows), track [n] (index in table.tracks) -> observations [n, DIM] (float32)."""
+def observe(raw: np.ndarray, track: np.ndarray, controls: Controls, table: TrackTable,
+            history: np.ndarray | None = None) -> np.ndarray:
+    """raw [n, OBS_DIM] (shm rows), track [n] (index in table.tracks) -> observations [n, DIM] (float32).
+    history [n, max(HISTORY), len(HIST_IDX)]: the car's HISTORY_SOURCES 1, 2, ... steps ago (needed with HISTORY)."""
     n = len(raw)
     red = np.maximum(raw[:, F["rpm_redline"]], 1.0)
     hw = np.maximum(raw[:, F["track_width"]], 1.0) * 0.5
@@ -102,15 +186,43 @@ def observe(raw: np.ndarray, track: np.ndarray, controls: Controls, table: Track
     x, y, yaw = (raw[:, F[k]].astype(np.float64)[:, None] for k in ("pos_x", "pos_y", "yaw"))
     c, si = np.cos(yaw), np.sin(yaw)
     edges = []
+    fixed = ROAD_SCALE == "fixed"
+    k = road_k(POINTS)[None, :]
     for o in (0, 2):  # left, right
         dx, dy = world[..., o] - x, world[..., o + 1] - y
-        edges += [(c * dx + si * dy) / 100, (c * dy - si * dx) / 50]  # forward, left
+        fwd, left = c * dx + si * dy, c * dy - si * dx
+        edges += [fwd / k, left / k] if fixed else [fwd / 100, left / 50]
     if HEIGHT != "none":
         z0 = 0.5 * (world[:, POINTS == 0, 4] + world[:, POINTS == 0, 5])  # [n, 1]: the road's height at the car
         if HEIGHT == "centre":
             edges.append((0.5 * (world[..., 4] + world[..., 5]) - z0) / 10)
-        else:
+        elif HEIGHT == "edges":
             edges += [(world[..., 4] - z0) / 10, (world[..., 5] - z0) / 10]
-    out = np.concatenate([car, gear, shift, prev, *edges], 1).astype(np.float32)
+        else:  # bank
+            dz, bank = 0.5 * (world[..., 4] + world[..., 5]) - z0, world[..., 4] - world[..., 5]
+            edges += [16 * dz / k, bank / 0.5] if fixed else [dz / 10, bank]
+    if REACH:
+        t = np.clip(POINTS[None, :] / np.maximum(raw[:, F["speed_x"]].astype(np.float64), 5.0)[:, None], -4.0, 20.0)
+        edges.append(t / 5 if fixed else t)
+    past = []
+    if HISTORY:
+        past = [history[:, np.array(HISTORY) - 1].reshape(n, -1)]
+    extra = [_privileged(raw, track, table, s[:, POINTS == 0][:, 0])] if PRIVILEGED else []
+    out = np.concatenate([car, gear, shift, prev, *past, *edges, *extra], 1).astype(np.float32)
     assert out.shape == (n, DIM)
     return out
+
+
+def _privileged(raw: np.ndarray, track: np.ndarray, table: TrackTable, s0: np.ndarray) -> np.ndarray:
+    """The critic's extra inputs (_PRIV_NAMES order). s0 [n]: the car's place along the lap (m)."""
+    w = lambda k: raw[:, [F[f"{k}{i}"] for i in range(4)]].astype(np.float64)  # noqa: E731  [n, 4]
+    load = np.maximum(w("wheel_load"), 1.0)
+    mu = w("wheel_mu")
+    wheel = [np.clip(w("wheel_slip") / np.maximum(w("wheel_slip_opt"), 1e-3), 0, 5),
+             np.clip(w("wheel_slip_side") / 10, -5, 5), np.clip(w("wheel_slip_long") / 10, -5, 5),
+             np.clip(w("wheel_load") / 5000, -1, 5),
+             np.clip(w("wheel_force") / np.maximum(load * mu, 1.0), 0, 3), mu / 2]
+    car = [raw[:, F["damage"]][:, None] / 1000, raw[:, F["wheels_off"]][:, None] / 4, raw[:, F["speed_z"]][:, None] / 10]
+    look = table.at(track, s0[:, None] + PRIV_POINTS[None, :], ("bot_speed", "bot_offset", "side_left", "side_right"))
+    ahead = [look[..., 0] / 50, look[..., 1] / 10, look[..., 2] / 20, look[..., 3] / 20]
+    return np.concatenate([*wheel, *car, *ahead], 1)

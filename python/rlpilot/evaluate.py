@@ -104,6 +104,14 @@ class _Layout:
         raise RuntimeError(f"suite scenarios with a non-finite launch: {ids} (make_suite.py checks launches: regenerate)")
 
 
+def _forget(policy, env) -> None:
+    """A policy with a memory (one with a reset(mask) method, train.StatefulPolicy) forgets it for the envs whose
+    episode just began."""
+    reset = getattr(policy, "reset", None)
+    if reset is not None:
+        reset(env.began)
+
+
 class Suite:
     """A scenario suite with its workers, which stay up between runs: starting 48 workers takes ~12 s, so train.py
     keeps one for all its evaluations. Each run plays every scenario once from a fresh race, so runs don't depend on
@@ -121,9 +129,11 @@ class Suite:
         lay.refill()
         results: list[dict | None] = [None] * len(suite)
         obs, _ = env.reset()
+        _forget(policy, env)
         while (lay.running >= 0).any():
             before = lay.running.copy()
             obs, _, _, _, info = env.step(policy(obs), before >= 0)
+            _forget(policy, env)
             if "episode_end" not in info:
                 continue
             e = info["episode_end"]
@@ -359,6 +369,7 @@ class GridLaps:
         at = {m: np.full(n, np.nan) for m in (START_AT, FLYING_FROM)}  # sim seconds when the car passed m metres
         rng = np.random.default_rng(seed)
         obs, _ = env.reset()
+        _forget(policy, env)
         active = np.ones(n, bool)
         LAPS, LAST_LAP, DFS = F["laps"], F["last_lap_time"], F["dist_from_start"]
         prev_laps = env._raw[:, LAPS].copy()
@@ -371,6 +382,7 @@ class GridLaps:
                 action[:, :2] += rng.normal(0.0, jitter, (n, 2)).astype(action.dtype)
             before_d, before_t = distance.copy(), now.copy()
             obs, _, term, trunc, info = env.step(action, active)
+            _forget(policy, env)
             raw = env._raw
             done = (term | trunc) & active
             going = active & ~done

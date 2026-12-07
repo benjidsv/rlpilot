@@ -19,7 +19,7 @@
 #endif
 
 #define RLP_MAGIC 0x31504C52u /* "RLP1" */
-#define RLP_VERSION 9
+#define RLP_VERSION 10
 #define RLP_MAX_CARS 8
 
 enum rlp_cmd { RLP_CMD_NONE = 0, RLP_CMD_STEP = 1, RLP_CMD_RESET = 2, RLP_CMD_QUIT = 3 };
@@ -64,6 +64,36 @@ enum rlp_field {
     RLP_F_ACCEL_Y,
     RLP_F_ACCEL_Z,         /* car frame (m/s^2), like ACCEL_X/Y: net acceleration, gravity included */
     RLP_F_TRACK_LENGTH,    /* m, constant */
+    /* Per wheel (FR FL RR RL), from the tyre model (simuv5 wheel.cpp): not inputs of the policy (a driver doesn't
+       know them), the critic's privileged inputs (train.py --critic-privileged). Protocol 10. */
+    RLP_F_WHEEL_SLIP0,     /* combined slip |(sx, sin slip angle)|, dimensionless (car->_wheelSlipNorm) */
+    RLP_F_WHEEL_SLIP1,
+    RLP_F_WHEEL_SLIP2,
+    RLP_F_WHEEL_SLIP3,
+    RLP_F_WHEEL_SLIP_OPT0, /* the slip of the tyre's peak force (constant per tyre): slip / this > 1 = past the peak */
+    RLP_F_WHEEL_SLIP_OPT1,
+    RLP_F_WHEEL_SLIP_OPT2,
+    RLP_F_WHEEL_SLIP_OPT3,
+    RLP_F_WHEEL_SLIP_SIDE0, /* m/s, sideways slip velocity (sin slip angle x speed) */
+    RLP_F_WHEEL_SLIP_SIDE1,
+    RLP_F_WHEEL_SLIP_SIDE2,
+    RLP_F_WHEEL_SLIP_SIDE3,
+    RLP_F_WHEEL_SLIP_LONG0, /* m/s, longitudinal slip velocity (+ = locking, - = spinning) */
+    RLP_F_WHEEL_SLIP_LONG1,
+    RLP_F_WHEEL_SLIP_LONG2,
+    RLP_F_WHEEL_SLIP_LONG3,
+    RLP_F_WHEEL_LOAD0,     /* N, vertical load */
+    RLP_F_WHEEL_LOAD1,
+    RLP_F_WHEEL_LOAD2,
+    RLP_F_WHEEL_LOAD3,
+    RLP_F_WHEEL_FORCE0,    /* N, the tyre's horizontal force |(Fx, Fy)| */
+    RLP_F_WHEEL_FORCE1,
+    RLP_F_WHEEL_FORCE2,
+    RLP_F_WHEEL_FORCE3,
+    RLP_F_WHEEL_MU0,       /* the tyre's effective mu x the friction of the surface under it */
+    RLP_F_WHEEL_MU1,
+    RLP_F_WHEEL_MU2,
+    RLP_F_WHEEL_MU3,
     RLP_N_FIELDS
 };
 #define RLP_OBS_DIM RLP_N_FIELDS

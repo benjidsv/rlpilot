@@ -143,6 +143,14 @@ class RacingEnv(VectorEnv):
         self._attempt = np.zeros(n, np.int64)
         self._next = self.starts[np.arange(n)]  # the start each pending env launches next (valid where _queued)
         self._queued = np.zeros(n, bool)
+        # envs whose episode began in the last reset() / step() (a stateful policy forgets its memory there)
+        self.began = np.zeros(n, bool)
+        # obs.HISTORY: the car's HISTORY_SOURCES 1, 2, ... steps ago, per env; _fresh: episode just began (its past
+        # is filled with its first state at the next observation)
+        depth = max(observation.HISTORY, default=0)
+        self._hist = np.zeros((n, depth, len(observation.HIST_IDX)), np.float32) if depth else None
+        self._hist_now = np.zeros((n, len(observation.HIST_IDX)), np.float32)
+        self._fresh = np.ones(n, bool)
 
     @property
     def driving(self) -> np.ndarray:
@@ -225,6 +233,8 @@ class RacingEnv(VectorEnv):
 
     def _begin(self, idx: np.ndarray) -> None:
         """Envs idx are launched (and kicked): their episode starts at the current state."""
+        self.began[idx] = True
+        self._fresh[idx] = True
         self.reward.reset(idx, self._raw)
         self._last_raw[idx] = self._raw[idx]
         self._ret[idx] = self._len[idx] = self._comp[:, idx] = 0
@@ -332,6 +342,7 @@ class RacingEnv(VectorEnv):
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
+        self.began[:] = False
         self._settle()
         self._pending[:], self._kick_left[:] = False, 0
         if seed is not None:
@@ -340,12 +351,26 @@ class RacingEnv(VectorEnv):
         return self._observe(), {}
 
     def _observe(self) -> np.ndarray:
-        return observation.observe(self._raw, self.track, self.controls, self.table)
+        if self._hist is None:
+            return observation.observe(self._raw, self.track, self.controls, self.table)
+        obs = observation.observe(self._raw, self.track, self.controls, self.table, self._hist)
+        self._hist_now = obs[:, observation.HIST_IDX]  # this state's values: pushed into the past at the next step
+        fresh = np.flatnonzero(self._fresh)
+        if len(fresh):  # an episode's first state: no past yet, so the past reads as this state
+            self._hist[fresh] = self._hist_now[fresh, None, :]
+            obs[fresh, observation.CAR_BASE:observation.CAR_DIM] = np.tile(self._hist_now[fresh],
+                                                                           len(observation.HISTORY))
+            self._fresh[fresh] = False
+        return obs
 
     def step(self, actions, active: np.ndarray | None = None):
         """actions [n, 3]. active [n] bool (default all): envs left out aren't simulated and can't end; their returned
         observation and reward are meaningless (evaluation pauses envs that have run out of scenarios)."""
         n = self.num_envs
+        self.began[:] = False
+        if self._hist is not None:  # the state the actions were chosen in becomes the past
+            self._hist[:, 1:] = self._hist[:, :-1]
+            self._hist[:, 0] = self._hist_now
         asked = np.ones(n, bool) if active is None else np.asarray(active, bool)
         on = asked & self.driving  # simulated and driven by the actions
         cmds = np.where(on, CMD_STEP, CMD_NONE).astype(np.uint32)

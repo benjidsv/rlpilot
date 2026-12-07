@@ -647,7 +647,45 @@ VARIANTS |= {
     # the 1D conv over the lookahead points (train.PointEncoder): on today's 21 points, then 65 points every 5 m
     "m3-conv": VARIANTS[M3] | {"encoder": "conv"},
     "m3-conv5": VARIANTS[M3] | {"encoder": "conv", "lookahead-step": 5.0},
+    # 2026-12-05 night, Mac (vs its 6 m3 seeds): a longer horizon (a crash's lost progress counts for more, the -10
+    # worth ~-6 instead of ~-3), and GAE crediting further ahead (lambda 0.98: ~1.6 s instead of ~0.76 s)
+    "m3-g998": VARIANTS[M3] | {"gamma": 0.998},
+    "m3-lambda98": VARIANTS[M3] | {"gae-lambda": 0.98},
+    # 2026-12-05 night, architecture (desktop, 6 seeds each, vs a desktop m3 control: dk20m-e4-mistake03).
+    # The critic sees what a driver only senses roughly (tyre slip / load / grip, damage, the bot's speed and the
+    # runoff ahead); the policy's inputs unchanged. Needs protocol 10
+    "m3-priv": VARIANTS[M3] | {"critic-privileged": True},
+    # SimBa-style residual net (embedding, 2 pre-LayerNorm residual blocks of 512 -> 2048 -> 512, LayerNorm)
+    "m3-res": VARIANTS[M3] | {"body": "residual", "hidden": 512, "res-blocks": 2},
+    # a short memory as inputs: the car's dynamic inputs 1, 3, 7, 15 steps back (~0.04-0.6 s)
+    "m3-hist": VARIANTS[M3] | {"obs-history": ("1", "3", "7", "15")},
+    # a long memory: an LSTM (256) between the first and the second layer, actor and critic
+    "m3-lstm": VARIANTS[M3] | {"recurrent": "lstm"},
+    # 2026-12-05 night, Mac: the conv encoder won (+5.2% pace, -35% losses vs m3), so the Mac stacks the critic's
+    # privileged inputs and the short history on it (vs the desktop's dk20m-m3-conv)
+    "m3-conv-priv": VARIANTS[M3] | {"encoder": "conv", "critic-privileged": True},
+    "m3-conv-hist": VARIANTS[M3] | {"encoder": "conv", "obs-history": ("1", "3", "7", "15")},
 }
+# 2026-12-06, observation round (docs/training-notes-2.md): baseline conv + privileged critic. The control adds the
+# points out to 500 m and the fixed road scale (both go into every arm); arm A the heights and banking, arm B the time
+# to reach each point. Desktop, 6 seeds each, 3 at once
+OBS_CONTROL = VARIANTS[M3] | {"encoder": "conv", "critic-privileged": True,
+                              "lookahead-far": ("350", "400", "450", "500"), "road-scale": "fixed"}
+VARIANTS |= {
+    "obs-control": OBS_CONTROL,
+    "obs-height": OBS_CONTROL | {"obs-height": "bank"},
+    "obs-reach": OBS_CONTROL | {"obs-reach": True},
+    # the control had ~70% more losses than m3-conv-priv: which of its two changes costs it
+    "obs-far": VARIANTS["m3-conv-priv"] | {"lookahead-far": ("350", "400", "450", "500")},
+    "obs-fixed": VARIANTS["m3-conv-priv"] | {"road-scale": "fixed"},
+}
+# arms A and B again on the baseline's running normalization (the fixed scale cost the losses), with or without the far
+# points depending on obs-far
+for base in ("m3-conv-priv", "obs-far"):
+    tag = "obs-far-" if base == "obs-far" else "obs-rms-"
+    VARIANTS |= {tag + "height": VARIANTS[base] | {"obs-height": "bank"},
+                 tag + "reach": VARIANTS[base] | {"obs-reach": True}}
+VARIANTS["obs-rms-both"] = VARIANTS["obs-rms-height"] | {"obs-reach": True}  # heights and time to reach together
 
 
 PREFIX = "sw"  # run names: <prefix>[<steps>m]-<variant> (--prefix; "pi" = post-interview runs)

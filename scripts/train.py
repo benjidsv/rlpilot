@@ -109,6 +109,33 @@ class Args:
     """--encoder conv: filters per conv layer"""
     conv_out: int = 128
     """--encoder conv: features the point encoder hands to the MLP"""
+    body: str = "mlp"
+    """the actor's and the critic's hidden layers (2026-12-05): "mlp" (2 x hidden, as CleanRL) or "residual"
+    (SimBa, Lee et al. 2024: a linear embedding, res_blocks pre-LayerNorm residual blocks of hidden -> 4 hidden ->
+    hidden with ReLU, a final LayerNorm: the structure that let RL nets get bigger without training worse)"""
+    res_blocks: int = 2
+    """--body residual: residual blocks per network"""
+    recurrent: str = "none"
+    """memory (2026-12-05): "none", or "lstm": an LSTM (hidden units) between the first and the second hidden layer,
+    in the actor and in the critic (one each). Trained on the rollout's sequences (each env's num_steps, from the state
+    it had at the rollout's start, reset at episode starts); minibatches are whole envs. Runs the rollout and the evals
+    on the CPU and the update without a CUDA graph"""
+    obs_history: tuple[int, ...] = ()
+    """a short memory as inputs (2026-12-05): the car's dynamic inputs as they were this many steps ago (a step is
+    ~0.04 s; e.g. 1 3 7 15 = up to ~0.6 s back), after the car's inputs (obs.configure). Saved in checkpoints"""
+    lookahead_far: tuple[float, ...] = ()
+    """more lookahead points beyond 300 m (2026-12-06; e.g. 350 400 450 500: the longest braking zones plus 1.5 s need
+    up to ~500 m). Saved in checkpoints"""
+    road_scale: str = "rms"
+    """the road channels' scale (obs.py): "rms" = x / 100, y / 50, then the running normalization; "fixed" = x and y /
+    (5 m + |s| / 2), heights and the rest at fixed scales, all outside the running normalization (2026-12-06). Saved
+    in checkpoints"""
+    obs_reach: bool = False
+    """a time-to-reach channel at the lookahead points: s / max(speed, 5 m/s) (2026-12-06). Saved in checkpoints"""
+    critic_privileged: bool = False
+    """the critic also sees what a driver only senses roughly (2026-12-05; obs.py: per-wheel slip against the tyre's
+    peak, slip speeds, loads, grip in use, surface grip; damage; the bot's speed and line and the runoff ahead). The
+    policy's inputs don't change. Needs protocol 10. Saved in checkpoints"""
     lookahead_step: float = 0.0
     """lookahead points: 0 = the 21 base points (dense near the car), > 0 = every step m from -20 to 300 m (5 = 65
     points; obs.configure). Saved in checkpoints"""
@@ -148,7 +175,8 @@ class Args:
     0 = off. Colored steering noise gave the best corners but weaving straights; fading it with speed lost the corner
     gain (it needs the noise at 30-50 m/s), this fades it where the road is straight instead (2026-11-25)"""
     obs_height: str = "none"
-    """optional inputs (obs.py): the road's height at the edge points, "centre" (21), "edges" (42) or "none" (off)"""
+    """optional inputs (obs.py): the road's height at the edge points, "centre" (21), "edges" (42), "bank" (the
+    centreline's height and the banking: 2 channels, 2026-12-06) or "none" (off)"""
     gearbox: str = "manual"
     """who shifts while the car moves: the policy ("manual") or an rpm rule ("auto", controls.auto_shift: up at 92% of
     the redline, down when the lower gear stays under 70%). With auto, the policy still shifts when the car is nearly
@@ -405,17 +433,34 @@ class Conv1dMM(nn.Conv1d):
         return y.reshape(n, out_len, self.out_channels).permute(0, 2, 1)
 
 
+def first_conv(channels, width, gain):
+    """rlpilot: the encoder's first conv. Channels past obs.BASE_CHANNELS (heights, banking, time to reach) start at
+    zero weight, and the base channels are drawn as a 4-channel layer's, from the same random numbers: an arm that adds
+    channels starts as the very network of the run without them (2026-12-06)."""
+    base = layer_init(Conv1dMM(min(channels, observation.BASE_CHANNELS), width, 5, padding=2), std=gain)
+    if channels <= observation.BASE_CHANNELS:
+        return base
+    with torch.random.fork_rng(devices=[]):  # building the wider layer draws its own init: keep the stream as is
+        conv = Conv1dMM(channels, width, 5, padding=2)
+    with torch.no_grad():
+        conv.weight.zero_()
+        conv.weight[:, : observation.BASE_CHANNELS] = base.weight
+        conv.bias.copy_(base.bias)
+    return conv
+
+
 class PointEncoder(nn.Module):
     """rlpilot (--encoder conv): the car's inputs pass through; the lookahead points ([channels, points], obs.py's
     layout after the car's CAR_DIM inputs) go through 3 conv layers along the points (kernel 5, the last two stride 2)
     and a linear layer to `out` features. out_dim = car inputs + out. The same filters read every stretch of road, so
     more points add length to the strip, not weights to the first layer."""
 
-    def __init__(self, car_dim, channels, n_points, act, width=32, out=128, first_gain=np.sqrt(2)):
+    def __init__(self, car_dim, channels, n_points, act, width=32, out=128, first_gain=np.sqrt(2), extra=0):
         super().__init__()
         self.car_dim, self.channels, self.n_points = car_dim, channels, n_points
+        self.extra = extra  # rlpilot: inputs after the points (the critic's privileged ones), passed by like the car's
         self.conv = nn.Sequential(
-            layer_init(Conv1dMM(channels, width, 5, padding=2), std=first_gain), act(),
+            first_conv(channels, width, first_gain), act(),
             layer_init(Conv1dMM(width, width, 5, stride=2, padding=2)), act(),
             layer_init(Conv1dMM(width, width, 5, stride=2, padding=2)), act(),
             nn.Flatten(),
@@ -423,11 +468,40 @@ class PointEncoder(nn.Module):
         with torch.no_grad():
             flat = self.conv(torch.zeros(1, channels, n_points)).shape[1]
         self.head = nn.Sequential(layer_init(nn.Linear(flat, out)), act())
-        self.out_dim = car_dim + out
+        self.out_dim = car_dim + out + extra
 
     def forward(self, x):
-        car, pts = x[:, : self.car_dim], x[:, self.car_dim:].reshape(-1, self.channels, self.n_points)
+        end = self.car_dim + self.channels * self.n_points
+        car, pts = x[:, : self.car_dim], x[:, self.car_dim: end].reshape(-1, self.channels, self.n_points)
+        if self.extra:
+            return torch.cat([car, self.head(self.conv(pts)), x[:, end:]], 1)
         return torch.cat([car, self.head(self.conv(pts))], 1)
+
+
+class ResBlock(nn.Module):
+    """rlpilot (--body residual): x + W2 relu(W1 LayerNorm(x)), hidden -> 4 hidden -> hidden (SimBa's block)"""
+
+    def __init__(self, hidden):
+        super().__init__()
+        self.net = nn.Sequential(nn.LayerNorm(hidden), layer_init(nn.Linear(hidden, 4 * hidden)), nn.ReLU(),
+                                 layer_init(nn.Linear(4 * hidden, hidden), std=1.0))
+
+    def forward(self, x):
+        return x + self.net(x)
+
+
+def run_lstm(lstm, x, h, c, done):
+    """rlpilot (--recurrent lstm): x [T, B, in] time-major, h / c [1, B, H] the state before x[0], done [T, B]
+    (1 = x[t] is an episode's first step: the state is zeroed before it). The sequence goes through the LSTM in one
+    call per stretch without resets (a stretch starts wherever some env resets). Returns (y [T, B, H], h, c)."""
+    rows = torch.nonzero(done.any(1)).flatten().tolist() if done.shape[0] > 1 else []
+    bounds = [0] + [t for t in rows if t > 0] + [x.shape[0]]
+    out = []
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        keep = (1.0 - done[a]).view(1, -1, 1)
+        y, (h, c) = lstm(x[a:b], (h * keep, c * keep))
+        out.append(y)
+    return torch.cat(out) if len(out) > 1 else out[0], h, c
 
 
 LOGSTD_MIN, LOGSTD_MAX = -3.5, 0.5  # rlpilot: a learned std stays in [0.03, 1.65]
@@ -453,36 +527,69 @@ class Agent(nn.Module):
     def __init__(
         self, envs, hidden=64, hold_bias=0.0, activation="tanh", first_gain=np.sqrt(2), learned_std=False,
         pedal_std_floor=0.0, steer_std_floor=0.0, std_max=0.0, encoder="mlp", conv_width=32, conv_out=128,
+        actor_dim=None, body="mlp", res_blocks=2, recurrent="none",
     ):  # rlpilot: activation, first_gain, learned_std and the std floors are our arguments (see Args)
         super().__init__()
         n_obs = np.array(envs.single_observation_space.shape).prod()
+        # rlpilot: actor_dim: the actor reads the first actor_dim inputs, the critic all of them (--critic-privileged).
+        # None = the same inputs (and the same code path as before)
+        self.actor_dim = None if actor_dim is None or actor_dim == n_obs else int(actor_dim)
+        n_in = {"critic": n_obs, "actor": n_obs if self.actor_dim is None else self.actor_dim}
         act = {"tanh": nn.Tanh, "relu": nn.ReLU}[activation]
+        if body not in ("mlp", "residual"):
+            raise ValueError(f"body: mlp or residual, not {body!r}")
+        if recurrent not in ("none", "lstm"):
+            raise ValueError(f"recurrent: none or lstm, not {recurrent!r}")
+        if recurrent != "none" and body != "mlp":
+            raise ValueError("--recurrent lstm goes with --body mlp")
         # rlpilot: --encoder conv puts a PointEncoder in front of the critic's and the actor's MLPs (one each)
         if encoder == "conv":
-            enc = lambda: PointEncoder(observation.CAR_DIM, observation.CHANNELS, len(observation.POINTS), act,  # noqa: E731
-                                       conv_width, conv_out, first_gain)
-            critic_enc, actor_enc = enc(), enc()
-            front = lambda e: [e, layer_init(nn.Linear(e.out_dim, hidden))]  # noqa: E731
+            enc = lambda who: PointEncoder(observation.CAR_DIM, observation.CHANNELS, len(observation.POINTS), act,  # noqa: E731
+                                           conv_width, conv_out, first_gain,
+                                           extra=n_in[who] - observation.ACTOR_DIM)  # the critic's privileged
+            critic_enc, actor_enc = enc("critic"), enc("actor")
+            front = lambda e, who: [e, layer_init(nn.Linear(e.out_dim, hidden))]  # noqa: E731
         elif encoder == "mlp":
-            front = lambda e: [layer_init(nn.Linear(n_obs, hidden), std=first_gain)]  # noqa: E731
+            front = lambda e, who: [layer_init(nn.Linear(n_in[who], hidden), std=first_gain)]  # noqa: E731
             critic_enc = actor_enc = None
         else:
             raise ValueError(f"encoder: mlp or conv, not {encoder!r}")
-        self.critic = nn.Sequential(
-            *front(critic_enc),
-            act(),
-            layer_init(nn.Linear(hidden, hidden)),
-            act(),
-            layer_init(nn.Linear(hidden, 1), std=1.0),
-        )
-        self.actor_body = (
-            nn.Sequential(  # rlpilot: was actor_mean, without its output layer
-                *front(actor_enc),
+        self.recurrent = recurrent != "none"
+        self.hidden = hidden
+        if body == "residual":  # rlpilot: SimBa: embedding, residual blocks, LayerNorm (no activation on the embedding)
+            res = lambda: [ResBlock(hidden) for _ in range(res_blocks)] + [nn.LayerNorm(hidden)]  # noqa: E731
+            self.critic = nn.Sequential(*front(critic_enc, "critic"), *res(), layer_init(nn.Linear(hidden, 1), std=1.0))
+            self.actor_body = nn.Sequential(*front(actor_enc, "actor"), *res())
+        elif self.recurrent:  # rlpilot: first layer -> LSTM -> second layer, in each network
+            self.critic_pre = nn.Sequential(*front(critic_enc, "critic"), act())
+            self.critic_lstm = nn.LSTM(hidden, hidden)
+            self.critic = nn.Sequential(layer_init(nn.Linear(hidden, hidden)), act(),
+                                        layer_init(nn.Linear(hidden, 1), std=1.0))
+            self.actor_pre = nn.Sequential(*front(actor_enc, "actor"), act())
+            self.actor_lstm = nn.LSTM(hidden, hidden)
+            self.actor_body = nn.Sequential(layer_init(nn.Linear(hidden, hidden)), act())
+            for lstm in (self.critic_lstm, self.actor_lstm):
+                for name, param in lstm.named_parameters():
+                    if "bias" in name:
+                        nn.init.constant_(param, 0)
+                    elif "weight" in name:
+                        nn.init.orthogonal_(param, 1.0)
+        else:
+            self.critic = nn.Sequential(
+                *front(critic_enc, "critic"),
                 act(),
                 layer_init(nn.Linear(hidden, hidden)),
                 act(),
+                layer_init(nn.Linear(hidden, 1), std=1.0),
             )
-        )
+            self.actor_body = (
+                nn.Sequential(  # rlpilot: was actor_mean, without its output layer
+                    *front(actor_enc, "actor"),
+                    act(),
+                    layer_init(nn.Linear(hidden, hidden)),
+                    act(),
+                )
+            )
         self.actor_mean = layer_init(
             nn.Linear(hidden, 2), std=0.01
         )  # rlpilot: steer, pedal
@@ -509,15 +616,54 @@ class Agent(nn.Module):
                     with torch.no_grad():
                         self.logstd_head.bias[i] = float(np.log(p / (1 - p)))
 
-    def get_value(self, x):
-        return self.critic(x)
+    def initial_state(self, n: int, device=None) -> torch.Tensor:
+        """rlpilot (--recurrent): the memory of n envs at an episode's start, [n, 4, hidden]: actor h, c, critic h, c"""
+        return torch.zeros(n, 4, self.hidden, device=device)
 
-    def get_action_and_value(self, x, action=None, steer_scale=None, shift_mask=None, noise=None, entropy=True):
+    def _actor_in(self, x):
+        return x if self.actor_dim is None else x[:, : self.actor_dim]
+
+    def _recurrent(self, which, x, state, done):
+        """rlpilot: which = "actor" / "critic"; x [T B, in] time-major (B = len(state)), state [B, 4, H] before x[0],
+        done [T B] (1 = an episode's first step). Returns (features [T B, H], its new h, c [B, H] each)."""
+        pre, lstm, k = (self.actor_pre, self.actor_lstm, 0) if which == "actor" else \
+            (self.critic_pre, self.critic_lstm, 2)
+        b = state.shape[0]
+        z = pre(self._actor_in(x) if which == "actor" else x).reshape(-1, b, self.hidden)
+        d = torch.zeros(z.shape[:2], device=x.device) if done is None else done.reshape(-1, b).to(z.dtype)
+        y, h, c = run_lstm(lstm, z, state[:, k][None].contiguous(), state[:, k + 1][None].contiguous(), d)
+        return y.reshape(-1, self.hidden), h[0], c[0]
+
+    def actor_features(self, x, state=None, done=None):
+        """rlpilot: the actor's last hidden layer (recurrent: from `state`; the new state goes to self.last_state)"""
+        if not self.recurrent:
+            return self.actor_body(self._actor_in(x))
+        if state is None:
+            raise ValueError("a recurrent agent needs its state (Agent.initial_state, then last_state)")
+        y, h, c = self._recurrent("actor", x, state, done)
+        self.last_state = torch.stack([h, c, state[:, 2], state[:, 3]], 1)
+        return self.actor_body(y)
+
+    def get_value(self, x, state=None, done=None):
+        if not self.recurrent:
+            return self.critic(x)
+        y, h, c = self._recurrent("critic", x, state, done)
+        return self.critic(y)
+
+    def get_action_and_value(self, x, action=None, steer_scale=None, shift_mask=None, noise=None, entropy=True,
+                             state=None, done=None):
         # rlpilot: steer_scale [n] multiplies the steering's std (steer_noise_scale); the update must pass the same
         # scale the rollout sampled with, so it is stored with the actions. shift_mask [n] (0 / 1): whether the shift
         # choice was used (--gearbox auto ignores it while moving): an unused choice adds nothing to the log-probability
-        # or the entropy. entropy=False (the rollout): not computed, None returned
-        h = self.actor_body(x)
+        # or the entropy. entropy=False (the rollout): not computed, None returned. Recurrent: state [B, 4, H] before
+        # x's first step, done [T B] (x time-major, T B rows); the state after x's last step goes to self.last_state
+        if self.recurrent:
+            ya, ha, ca = self._recurrent("actor", x, state, done)
+            yc, hc, cc = self._recurrent("critic", x, state, done)
+            self.last_state = torch.stack([ha, ca, hc, cc], 1)
+            h, value = self.actor_body(ya), self.critic(yc)
+        else:
+            h = self.actor_body(self._actor_in(x))
         action_mean = self.actor_mean(h)
         if self.learned_std:  # rlpilot: squashed into [LOGSTD_MIN, LOGSTD_MAX], so no state's noise can vanish
             if self.floored:  # rlpilot: --pedal-std-floor / --steer-std-floor
@@ -545,12 +691,12 @@ class Agent(nn.Module):
             action[:, 2].long()
         ) * mask
         entropy = probs.entropy().sum(1) + shift.entropy() * mask if entropy else None
-        return action, logprob, entropy, self.critic(x)
+        return action, logprob, entropy, value if self.recurrent else self.critic(x)
 
     def act_deterministic(
-        self, x
-    ):  # rlpilot: for evaluation: the mean and the most likely shift
-        h = self.actor_body(x)
+        self, x, state=None, done=None
+    ):  # rlpilot: for evaluation: the mean and the most likely shift (recurrent: StatefulPolicy keeps the state)
+        h = self.actor_features(x, state, done)
         return torch.cat(
             [self.actor_mean(h), self.shift_logits(h).argmax(1, keepdim=True).float()],
             1,
@@ -643,13 +789,15 @@ def steer_noise_scale(norm, x, args, speed=None):
     return scale
 
 
-def minibatch_losses(learner, args, batch, mb_inds):
+def minibatch_losses(learner, args, batch, mb_inds, mb_envs=None):
     """rlpilot: CleanRL's minibatch losses, moved into a function (unchanged) so they can be compiled or captured.
     batch: the flattened rollout's tensors by name. Returns (loss, approx_kl, clipfrac, old_approx_kl, pg_loss,
-    v_loss, entropy_loss)"""
+    v_loss, entropy_loss). Recurrent: mb_inds are whole envs' sequences, time-major (mb_envs: those envs), run from
+    their state at the rollout's start (batch["init_state"]) with the resets at batch["dones"]"""
+    rec = {} if mb_envs is None else {"state": batch["init_state"][mb_envs], "done": batch["dones"][mb_inds]}
     _, newlogprob, entropy, newvalue = learner.get_action_and_value(
         batch["obs"][mb_inds], batch["actions"][mb_inds], steer_scale=batch["steer_scales"][mb_inds],
-        shift_mask=batch["shift_masks"][mb_inds]
+        shift_mask=batch["shift_masks"][mb_inds], **rec
     )  # rlpilot: the steering noise's scale the actions were sampled with, which shifts were used
     logratio = newlogprob - batch["logprobs"][mb_inds]
     ratio = logratio.exp()
@@ -694,10 +842,11 @@ def minibatch_losses(learner, args, batch, mb_inds):
     return loss, approx_kl, clipfrac, old_approx_kl, pg_loss, v_loss, entropy_loss
 
 
-def minibatch_step(learner, optimizer, args, batch, mb_inds, losses=minibatch_losses):
+def minibatch_step(learner, optimizer, args, batch, mb_inds, losses=minibatch_losses, mb_envs=None):
     """rlpilot: one minibatch's gradient step. Returns the minibatch's statistics as tensors (no wait for the device):
     (approx_kl, clipfrac, grad_norm before clipping, old_approx_kl, pg_loss, v_loss, entropy_loss)"""
-    loss, approx_kl, clipfrac, old_approx_kl, pg_loss, v_loss, entropy_loss = losses(learner, args, batch, mb_inds)
+    loss, approx_kl, clipfrac, old_approx_kl, pg_loss, v_loss, entropy_loss = losses(
+        learner, args, batch, mb_inds, **({} if mb_envs is None else {"mb_envs": mb_envs}))
     optimizer.zero_grad(set_to_none=False)  # rlpilot: kept allocated (a CUDA graph needs fixed addresses); same sums
     loss.backward()
     grad_norm = nn.utils.clip_grad_norm_(learner.parameters(), args.max_grad_norm)
@@ -815,6 +964,32 @@ class GraphedEval:
         return host.numpy().copy()
 
 
+class StatefulPolicy:
+    """rlpilot (--recurrent): the deterministic policy with a memory per env, for the evals (evaluate's loops call
+    reset(env.began) after every reset / step: those envs forget). fn(x [n, obs] normalized, CPU) -> actions numpy."""
+
+    def __init__(self, agent, normalize=None):
+        self.agent, self.normalize, self.state = agent, normalize, None
+
+    def reset(self, mask=None):
+        if self.state is not None:
+            if mask is None or len(mask) != len(self.state):  # another env (the drives' grid after the suite)
+                self.state = None
+            elif np.any(mask):
+                self.state[torch.as_tensor(np.asarray(mask, bool))] = 0.0
+
+    def __call__(self, x):
+        if self.normalize is not None:
+            x = self.normalize(x)
+        x = torch.as_tensor(x)
+        if self.state is None or len(self.state) != len(x):
+            self.state = self.agent.initial_state(len(x))
+        with torch.no_grad():
+            out = self.agent.act_deterministic(x, self.state)
+        self.state = self.agent.last_state
+        return out.numpy()
+
+
 def set_lr(optimizer, lr: float) -> None:
     """rlpilot: in place when the lr is a tensor (--cuda-graph: the graph reads it)"""
     group = optimizer.param_groups[0]
@@ -841,6 +1016,9 @@ def run_eval(
             return graphed(x)
         with torch.no_grad():
             return agent.act_deterministic(x).numpy()
+
+    if agent.recurrent:  # rlpilot: a memory per env, reset by evaluate's loops (env.began)
+        policy = StatefulPolicy(agent, norm.normalize)
 
     t0 = time.time()
     if final:  # every tier: the scenarios eval_tiers shares play the same (each is a fresh race)
@@ -905,7 +1083,12 @@ def run_eval(
 
 if __name__ == "__main__":
     args = tyro.cli(Args)
-    observation.configure(args.obs_height, args.fixed_gear_inputs, args.lookahead_step)  # rlpilot: before any env or policy
+    observation.configure(args.obs_height, args.fixed_gear_inputs, args.lookahead_step, args.obs_history,
+                          args.critic_privileged, args.lookahead_far, args.road_scale, args.obs_reach)  # rlpilot: before any env or policy
+    if args.recurrent != "none":  # rlpilot: the graphs have no state, and minibatches are whole envs
+        args.rollout_device, args.cuda_graph = "cpu", False
+        if args.num_envs % args.num_minibatches:
+            raise ValueError("--recurrent: num_envs must be a multiple of num_minibatches (minibatches are envs)")
     controls.configure(args.gearbox, args.auto_upshift)  # rlpilot
     args.batch_size = int(args.num_envs * args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
@@ -950,7 +1133,8 @@ if __name__ == "__main__":
 
     agent = Agent(envs, args.hidden, args.hold_bias, args.activation, args.first_gain, args.learned_std,
                   args.pedal_std_floor, args.steer_std_floor, args.std_max, args.encoder, args.conv_width,
-                  args.conv_out)  # rlpilot: hidden width, hold bias, encoder; CPU
+                  args.conv_out, actor_dim=observation.ACTOR_DIM, body=args.body, res_blocks=args.res_blocks,
+                  recurrent=args.recurrent)  # rlpilot: hidden width, hold bias, encoder, body, memory; CPU
     learner = agent if device == cpu else copy.deepcopy(agent).to(device)  # rlpilot
     # rlpilot: fused Adam on CUDA (one kernel for every parameter instead of a dozen per tensor)
     use_graph = device.type == "cuda" and args.cuda_graph  # rlpilot
@@ -984,6 +1168,7 @@ if __name__ == "__main__":
     next_obs, _ = envs.reset(seed=args.seed)
     next_obs = torch.Tensor(next_obs)
     next_done = torch.zeros(args.num_envs)
+    state = agent.initial_state(args.num_envs) if agent.recurrent else None  # rlpilot: --recurrent, per env
     colored = ColoredNoise(args.num_envs, args.noise_beta, args.noise_dims, args.seed) if args.noise_beta > 0 \
         else None  # rlpilot: off = probs.sample(), as CleanRL
     rollout_policy = eval_policy = None  # rlpilot: --rollout-device
@@ -1043,6 +1228,7 @@ if __name__ == "__main__":
 
         ended = []  # rlpilot: statistics of the episodes that ended during this rollout
         logs = {}  # rlpilot: this iteration's metrics, one wandb.log at its end
+        init_state = state.clone() if state is not None else None  # rlpilot: the memory the sequences start from
         for step in range(0, args.num_steps):
             global_step += args.num_envs
             obs[step] = next_obs
@@ -1059,10 +1245,13 @@ if __name__ == "__main__":
                     action, logprob, value, std, mean = rollout_policy(next_obs, steer_scales[step], shift_masks[step],
                                                                        noise)
                 else:
+                    rec = {} if state is None else {"state": state, "done": next_done}  # rlpilot: --recurrent
                     action, logprob, _, value = agent.get_action_and_value(next_obs, steer_scale=steer_scales[step],
                                                                            shift_mask=shift_masks[step], noise=noise,
-                                                                           entropy=False)  # rlpilot: unused here
+                                                                           entropy=False, **rec)  # rlpilot: unused
                     std, mean = agent.last_std, agent.last_mean
+                    if state is not None:
+                        state = agent.last_state
                 values[step] = value.flatten()
                 stds[step], speeds[step] = std, speed  # rlpilot
                 means[step] = mean  # rlpilot
@@ -1087,8 +1276,9 @@ if __name__ == "__main__":
                 with torch.no_grad():
                     final = torch.Tensor(infos["final_obs"][cut])
                     reward = reward.copy()
+                    rec = {} if state is None else {"state": state[torch.as_tensor(cut)]}  # rlpilot: carried on
                     reward[cut] += (
-                        args.gamma * agent.get_value(final).flatten().numpy()
+                        args.gamma * agent.get_value(final, **rec).flatten().numpy()
                     )
             rewards[step] = torch.tensor(reward).view(-1)
             next_obs, next_done = (
@@ -1149,7 +1339,8 @@ if __name__ == "__main__":
 
         # bootstrap value if not done
         with torch.no_grad():
-            next_value = agent.get_value(next_obs).reshape(1, -1)
+            rec = {} if state is None else {"state": state, "done": next_done}  # rlpilot: --recurrent
+            next_value = agent.get_value(next_obs, **rec).reshape(1, -1)
             advantages = torch.zeros_like(rewards)  # rlpilot: on the CPU (256 tiny steps: faster than on a GPU)
             lastgaelam = 0
             for t in reversed(range(args.num_steps)):
@@ -1190,6 +1381,8 @@ if __name__ == "__main__":
             "steer_scales": steer_scales.reshape(-1),  # rlpilot
             "shift_masks": shift_masks.reshape(-1),  # rlpilot
         }
+        if state is not None:  # rlpilot: --recurrent: resets inside the sequences, and where they start from
+            batch["dones"], batch["init_state"] = dones.reshape(-1), init_state
 
         # Optimizing the policy and value network
         t_update = clock()  # rlpilot
@@ -1201,14 +1394,29 @@ if __name__ == "__main__":
             step_fn = graphed.step
         else:
             batch = {k: v.to(device) for k, v in batch.items()}
-            step_fn = lambda mb: minibatch_step(learner, optimizer, args, batch, mb, losses_fn)  # noqa: E731
+            step_fn = lambda mb, envs_=None: minibatch_step(learner, optimizer, args, batch, mb, losses_fn,  # noqa: E731
+                                                            mb_envs=envs_)
         b_inds = np.arange(args.batch_size)
+        if agent.recurrent:  # rlpilot: minibatches of whole envs (their num_steps in time order)
+            env_inds, per_mb = np.arange(args.num_envs), args.num_envs // args.num_minibatches
+            t_rows = torch.arange(args.num_steps, device=device)[:, None] * args.num_envs
         # rlpilot: the per-minibatch statistics stay tensors on the update device until the update is over: a .item()
         # per minibatch waits for the GPU each time (3 x 32 waits per update)
         clipfracs = []
         grad_norms = []  # rlpilot: before clipping, one per minibatch
         epoch_kls = []  # rlpilot: per epoch, the mean approx_kl of its minibatches (each measured before its own step)
         for epoch in range(args.update_epochs):
+            if agent.recurrent:  # rlpilot
+                np.random.shuffle(env_inds)
+                epoch_kls.append([])
+                for start in range(0, args.num_envs, per_mb):
+                    mb_envs = torch.as_tensor(env_inds[start:start + per_mb], device=device)
+                    approx_kl, clipfrac, grad_norm, old_approx_kl, pg_loss, v_loss, entropy_loss = step_fn(
+                        (t_rows + mb_envs[None, :]).reshape(-1), mb_envs)
+                    epoch_kls[-1].append(approx_kl)
+                    clipfracs.append(clipfrac)
+                    grad_norms.append(grad_norm)
+                continue
             np.random.shuffle(b_inds)
             d_inds = torch.as_tensor(b_inds, device=device)  # rlpilot: one copy per epoch, not one per minibatch
             epoch_kls.append([])
