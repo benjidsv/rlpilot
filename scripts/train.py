@@ -104,11 +104,26 @@ class Args:
     encoder: str = "mlp"
     """how the actor and the critic read the lookahead points: "mlp" (flat, with everything else) or "conv" (a 1D
     conv along the points, per channel = left / right edge x / y and the heights, its features joined with the car's
-    inputs before the MLP; PointEncoder). 2026-12-05: more points collapsed the MLP before, a conv may take them"""
+    inputs before the MLP; PointEncoder). 2026-12-05: more points collapsed the MLP before, a conv may take them.
+    "attention" (2026-12-07): each point a token (its channels and its distance along the road, plus a learned
+    embedding of its place), the car's inputs one more token, attn_layers transformer layers over all of them
+    (PointAttention)"""
     conv_width: int = 32
     """--encoder conv: filters per conv layer"""
     conv_out: int = 128
-    """--encoder conv: features the point encoder hands to the MLP"""
+    """--encoder conv / attention: features the point encoder hands to the MLP"""
+    attn_dim: int = 32
+    """--encoder attention: width of each point's token"""
+    attn_layers: int = 2
+    """--encoder attention: transformer layers over the points"""
+    attn_heads: int = 4
+    """--encoder attention: heads per layer"""
+    mirror: bool = False
+    """left / right mirror-equivariant policy (2026-12-07): the actor's mean is the average of its output for the
+    observation and the mirror image of its output for the mirrored observation (steering changes sign), its std and
+    shift choice and the critic's value the plain average, so a left corner and the same corner to the right are
+    driven alike by construction. The running normalization's statistics are kept symmetric (fed both images).
+    Doubles the network's work. Not with --recurrent"""
     body: str = "mlp"
     """the actor's and the critic's hidden layers (2026-12-05): "mlp" (2 x hidden, as CleanRL) or "residual"
     (SimBa, Lee et al. 2024: a linear embedding, res_blocks pre-LayerNorm residual blocks of hidden -> 4 hidden ->
@@ -132,6 +147,9 @@ class Args:
     in checkpoints"""
     obs_reach: bool = False
     """a time-to-reach channel at the lookahead points: s / max(speed, 5 m/s) (2026-12-06). Saved in checkpoints"""
+    road_frame: str = "car"
+    """the frame of the road points (obs.py): "car" = along the car's heading; "road" = along the road's direction at
+    the car, so a yaw doesn't swing the road ahead (2026-12-07). Saved in checkpoints"""
     critic_privileged: bool = False
     """the critic also sees what a driver only senses roughly (2026-12-05; obs.py: per-wheel slip against the tyre's
     peak, slip speeds, loads, grip in use, surface grip; damage; the bot's speed and line and the runoff ahead). The
@@ -270,6 +288,16 @@ class Args:
     mistake_fade: float = 0.0
     """step from which the mistake share fades linearly to 0 at the last step (0 = never): the end of the run then
     drives the normal starts again, to win back the pace mistake starts cost (2026-12-05)"""
+    slow_share: float = 0.0
+    """share of the training starts (not on the grid, not already mistake starts) placed shortly before a stretch of
+    road where the policy loses time lately, against its own pace vs the bot on that track (env.py slow_weights;
+    2026-12-07, user: practise where it's slow, not the straights). 0 = off"""
+    slow_back: tuple[float, float] = (50.0, 250.0)
+    """m before the picked stretch a slow start is placed (uniform between the two)"""
+    slow_bin: float = 25.0
+    """m per stretch the time lost is measured over"""
+    slow_halflife: float = 20000.0
+    """env steps (all envs at once) over which the measured time halves its weight: ~1M agent steps at 48 envs"""
     wall_cost: float = 0.0
     """reward lost per step of wall damage, at 40 m/s: scales with the speed squared (Fuchs et al. 2021: -c |v|^2 in
     wall contact; without it their car grinded along the walls, a fixed cost made it freeze). 1 = 10 m of progress
@@ -338,8 +366,11 @@ class NormalizeObservation(gym.vector.VectorWrapper):
     # rlpilot: gymnasium's NormalizeObservation + TransformObservation(clip), for an env that resets in the same step
     # (gymnasium's refuse it, since they can't see info["final_obs"]): the final observations are normalized too.
     # rlpilot: inputs marked `fixed` are already at a fixed scale (obs.FIXED) and pass through unchanged.
-    def __init__(self, env, epsilon=1e-8, fixed=None):
+    def __init__(self, env, epsilon=1e-8, fixed=None, mirror=None):
         super().__init__(env)
+        # rlpilot: mirror = obs.mirror_map()'s (perm, sign): the statistics are fed each batch and its mirror image,
+        # so they're symmetric and the mirror commutes with the normalization (--mirror)
+        self.mirror = mirror
         self.obs_rms = gym.wrappers.utils.RunningMeanStd(
             shape=self.single_observation_space.shape
         )
@@ -355,14 +386,21 @@ class NormalizeObservation(gym.vector.VectorWrapper):
         std = np.where(self.fixed, 1.0, np.sqrt(self.obs_rms.var + self.epsilon))
         return np.clip((obs - mean) / std, -10, 10).astype(np.float32)
 
+    def _update(self, obs):
+        if self.mirror is None:
+            self.obs_rms.update(obs)
+        else:
+            perm, sign = self.mirror
+            self.obs_rms.update(np.concatenate([obs, obs[:, perm] * sign]))
+
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
-        self.obs_rms.update(obs)
+        self._update(obs)
         return self.normalize(obs), info
 
     def step(self, actions):
         obs, reward, terminated, truncated, info = self.env.step(actions)
-        self.obs_rms.update(obs)
+        self._update(obs)
         if "final_obs" in info:
             info["final_obs"] = self.normalize(info["final_obs"])
         return self.normalize(obs), reward, terminated, truncated, info
@@ -394,6 +432,8 @@ def make_env(
         mistake_share=args.mistake_share,  # rlpilot
         mistake_back=tuple(args.mistake_back),  # rlpilot
         mistake_memory=args.mistake_memory, mistake_scrape_weight=args.mistake_scrape_weight,  # rlpilot
+        slow_share=args.slow_share, slow_back=tuple(args.slow_back), slow_bin=args.slow_bin,  # rlpilot
+        slow_halflife=args.slow_halflife,  # rlpilot
         idle_cost=args.idle_cost,  # rlpilot
         wrong_way_cost=args.wrong_way_cost,  # rlpilot
         heading_potential=args.heading_potential,  # rlpilot
@@ -403,7 +443,7 @@ def make_env(
         spin_us=args.spin_us, client_spin_us=args.client_spin_us,  # rlpilot
     )
     env = norm = NormalizeObservation(
-        env, fixed=observation.FIXED
+        env, fixed=observation.FIXED, mirror=observation.mirror_map() if args.mirror else None
     )  # kept to normalize the eval's observations the same way
     env = gym.wrappers.vector.NormalizeReward(env, gamma=args.gamma)
     env = gym.wrappers.vector.TransformReward(
@@ -478,6 +518,37 @@ class PointEncoder(nn.Module):
         return torch.cat([car, self.head(self.conv(pts))], 1)
 
 
+class PointAttention(nn.Module):
+    """rlpilot (--encoder attention, 2026-12-07): the lookahead points as tokens: each point's channels and its
+    distance along the road (s / 100) embedded to `dim`, plus a learned embedding of its place in the list; the car's
+    inputs one more token. `layers` pre-LayerNorm transformer layers (heads, 2 dim feed-forward, no dropout) over all
+    of them, then the point tokens flattened through a linear layer to `out` features (as PointEncoder's head: it
+    keeps which point said what) joined with the car token's output. out_dim = car inputs + dim + out (+ extra)."""
+
+    def __init__(self, car_dim, channels, n_points, act, dim=32, layers=2, heads=4, out=128, extra=0):
+        super().__init__()
+        self.car_dim, self.channels, self.n_points, self.extra = car_dim, channels, n_points, extra
+        self.register_buffer("dist", torch.as_tensor(observation.POINTS / 100.0, dtype=torch.float32)[None, :, None],
+                             persistent=False)
+        self.embed = layer_init(nn.Linear(channels + 1, dim), std=1.0)
+        self.place = nn.Parameter(torch.randn(1, n_points, dim) * 0.02)
+        self.car = layer_init(nn.Linear(car_dim, dim), std=1.0)
+        layer = nn.TransformerEncoderLayer(dim, heads, 2 * dim, dropout=0.0, batch_first=True, norm_first=True)
+        self.blocks = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Sequential(layer_init(nn.Linear(n_points * dim, out)), act())
+        self.out_dim = car_dim + dim + out + extra
+
+    def forward(self, x):
+        end = self.car_dim + self.channels * self.n_points
+        car = x[:, : self.car_dim]
+        pts = x[:, self.car_dim: end].reshape(-1, self.channels, self.n_points).transpose(1, 2)  # [n, points, ch]
+        tok = self.embed(torch.cat([pts, self.dist.expand(len(x), -1, -1)], 2)) + self.place
+        tok = self.norm(self.blocks(torch.cat([self.car(car)[:, None], tok], 1)))
+        parts = [car, tok[:, 0], self.head(tok[:, 1:].flatten(1))]
+        return torch.cat(parts + ([x[:, end:]] if self.extra else []), 1)
+
+
 class ResBlock(nn.Module):
     """rlpilot (--body residual): x + W2 relu(W1 LayerNorm(x)), hidden -> 4 hidden -> hidden (SimBa's block)"""
 
@@ -527,7 +598,8 @@ class Agent(nn.Module):
     def __init__(
         self, envs, hidden=64, hold_bias=0.0, activation="tanh", first_gain=np.sqrt(2), learned_std=False,
         pedal_std_floor=0.0, steer_std_floor=0.0, std_max=0.0, encoder="mlp", conv_width=32, conv_out=128,
-        actor_dim=None, body="mlp", res_blocks=2, recurrent="none",
+        actor_dim=None, body="mlp", res_blocks=2, recurrent="none", attn_dim=32, attn_layers=2, attn_heads=4,
+        mirror=False,
     ):  # rlpilot: activation, first_gain, learned_std and the std floors are our arguments (see Args)
         super().__init__()
         n_obs = np.array(envs.single_observation_space.shape).prod()
@@ -549,11 +621,27 @@ class Agent(nn.Module):
                                            extra=n_in[who] - observation.ACTOR_DIM)  # the critic's privileged
             critic_enc, actor_enc = enc("critic"), enc("actor")
             front = lambda e, who: [e, layer_init(nn.Linear(e.out_dim, hidden))]  # noqa: E731
+        elif encoder == "attention":  # rlpilot: PointAttention, the same way
+            enc = lambda who: PointAttention(observation.CAR_DIM, observation.CHANNELS, len(observation.POINTS), act,  # noqa: E731
+                                             attn_dim, attn_layers, attn_heads, conv_out,
+                                             extra=n_in[who] - observation.ACTOR_DIM)
+            critic_enc, actor_enc = enc("critic"), enc("actor")
+            front = lambda e, who: [e, layer_init(nn.Linear(e.out_dim, hidden))]  # noqa: E731
         elif encoder == "mlp":
             front = lambda e, who: [layer_init(nn.Linear(n_in[who], hidden), std=first_gain)]  # noqa: E731
             critic_enc = actor_enc = None
         else:
-            raise ValueError(f"encoder: mlp or conv, not {encoder!r}")
+            raise ValueError(f"encoder: mlp, conv or attention, not {encoder!r}")
+        if mirror and recurrent != "none":
+            raise ValueError("--mirror doesn't go with --recurrent")
+        self.mirror = bool(mirror)
+        if self.mirror:  # rlpilot: not parameters, derived from the inputs' layout: kept out of checkpoints
+            perm, sign = observation.mirror_map()
+            if len(perm) != n_obs:
+                raise ValueError(f"--mirror: the mirror map has {len(perm)} inputs, the env {n_obs}")
+            self.register_buffer("mirror_perm", torch.as_tensor(perm, dtype=torch.long), persistent=False)
+            self.register_buffer("mirror_sign", torch.as_tensor(sign, dtype=torch.float32), persistent=False)
+            self.register_buffer("mirror_act", torch.tensor([-1.0, 1.0]), persistent=False)  # steer, pedal
         self.recurrent = recurrent != "none"
         self.hidden = hidden
         if body == "residual":  # rlpilot: SimBa: embedding, residual blocks, LayerNorm (no activation on the embedding)
@@ -623,6 +711,28 @@ class Agent(nn.Module):
     def _actor_in(self, x):
         return x if self.actor_dim is None else x[:, : self.actor_dim]
 
+    def _both(self, x):
+        """rlpilot (--mirror): x and its mirror image stacked, [2 n, obs] (else x)"""
+        return torch.cat([x, x[:, self.mirror_perm] * self.mirror_sign]) if self.mirror else x
+
+    def _heads(self, h):
+        """rlpilot: the actor's outputs from its features h: mean [n, 2], log-std head's output (learned std, else
+        None), shift logits [n, 3]. --mirror: h holds both images; the mean is the average of the observation's and the
+        mirrored one's mirrored back (steer changes sign), the others the plain average."""
+        mean, shift = self.actor_mean(h), self.shift_logits(h)
+        std = self.logstd_head(h) if self.learned_std else None
+        if self.mirror:
+            n = len(h) // 2
+            mean = 0.5 * (mean[:n] + mean[n:] * self.mirror_act)
+            shift = 0.5 * (shift[:n] + shift[n:])
+            std = None if std is None else 0.5 * (std[:n] + std[n:])
+        return mean, std, shift
+
+    def actor_outputs(self, x):
+        """rlpilot: (mean [n, 2], shift logits [n, 3]) for normalized observations x: what eval.Driver needs"""
+        mean, _, shift = self._heads(self.actor_features(x))
+        return mean, shift
+
     def _recurrent(self, which, x, state, done):
         """rlpilot: which = "actor" / "critic"; x [T B, in] time-major (B = len(state)), state [B, 4, H] before x[0],
         done [T B] (1 = an episode's first step). Returns (features [T B, H], its new h, c [B, H] each)."""
@@ -636,17 +746,23 @@ class Agent(nn.Module):
 
     def actor_features(self, x, state=None, done=None):
         """rlpilot: the actor's last hidden layer (recurrent: from `state`; the new state goes to self.last_state)"""
-        if not self.recurrent:
-            return self.actor_body(self._actor_in(x))
+        if not self.recurrent:  # --mirror: [2 n, hidden], both images (_heads averages them)
+            return self.actor_body(self._actor_in(self._both(x)))
         if state is None:
             raise ValueError("a recurrent agent needs its state (Agent.initial_state, then last_state)")
         y, h, c = self._recurrent("actor", x, state, done)
         self.last_state = torch.stack([h, c, state[:, 2], state[:, 3]], 1)
         return self.actor_body(y)
 
+    def _value(self, x):
+        if not self.mirror:
+            return self.critic(x)
+        v = self.critic(self._both(x))
+        return 0.5 * (v[: len(x)] + v[len(x):])
+
     def get_value(self, x, state=None, done=None):
         if not self.recurrent:
-            return self.critic(x)
+            return self._value(x)
         y, h, c = self._recurrent("critic", x, state, done)
         return self.critic(y)
 
@@ -663,14 +779,14 @@ class Agent(nn.Module):
             self.last_state = torch.stack([ha, ca, hc, cc], 1)
             h, value = self.actor_body(ya), self.critic(yc)
         else:
-            h = self.actor_body(self._actor_in(x))
-        action_mean = self.actor_mean(h)
+            h = self.actor_features(x)
+        action_mean, std_out, shift_logits = self._heads(h)  # rlpilot
         if self.learned_std:  # rlpilot: squashed into [LOGSTD_MIN, LOGSTD_MAX], so no state's noise can vanish
             if self.floored:  # rlpilot: --pedal-std-floor / --steer-std-floor
                 lo, hi = self.logstd_min, self.logstd_max
-                action_logstd = lo + (hi - lo) * torch.sigmoid(self.logstd_head(h))
+                action_logstd = lo + (hi - lo) * torch.sigmoid(std_out)
             else:
-                action_logstd = LOGSTD_MIN + (LOGSTD_MAX - LOGSTD_MIN) * torch.sigmoid(self.logstd_head(h))
+                action_logstd = LOGSTD_MIN + (LOGSTD_MAX - LOGSTD_MIN) * torch.sigmoid(std_out)
         else:
             action_logstd = self.actor_logstd.expand_as(action_mean)
             if self.floored:  # rlpilot: a std floor / cap without a learned std: a clamp
@@ -680,7 +796,7 @@ class Agent(nn.Module):
             action_std = action_std * torch.stack([steer_scale, torch.ones_like(steer_scale)], 1)
         self.last_mean, self.last_std = action_mean.detach(), action_std.detach()  # rlpilot: for the logs
         probs = Normal(action_mean, action_std)
-        shift = Categorical(logits=self.shift_logits(h))
+        shift = Categorical(logits=shift_logits)
         if action is None:
             if noise is None:
                 action = torch.cat([probs.sample(), shift.sample()[:, None].float()], 1)
@@ -691,14 +807,14 @@ class Agent(nn.Module):
             action[:, 2].long()
         ) * mask
         entropy = probs.entropy().sum(1) + shift.entropy() * mask if entropy else None
-        return action, logprob, entropy, value if self.recurrent else self.critic(x)
+        return action, logprob, entropy, value if self.recurrent else self._value(x)
 
     def act_deterministic(
         self, x, state=None, done=None
     ):  # rlpilot: for evaluation: the mean and the most likely shift (recurrent: StatefulPolicy keeps the state)
-        h = self.actor_features(x, state, done)
+        mean, _, shift = self._heads(self.actor_features(x, state, done))
         return torch.cat(
-            [self.actor_mean(h), self.shift_logits(h).argmax(1, keepdim=True).float()],
+            [mean, shift.argmax(1, keepdim=True).float()],
             1,
         )
 
@@ -1084,7 +1200,8 @@ def run_eval(
 if __name__ == "__main__":
     args = tyro.cli(Args)
     observation.configure(args.obs_height, args.fixed_gear_inputs, args.lookahead_step, args.obs_history,
-                          args.critic_privileged, args.lookahead_far, args.road_scale, args.obs_reach)  # rlpilot: before any env or policy
+                          args.critic_privileged, args.lookahead_far, args.road_scale, args.obs_reach,
+                          args.road_frame)  # rlpilot: before any env or policy
     if args.recurrent != "none":  # rlpilot: the graphs have no state, and minibatches are whole envs
         args.rollout_device, args.cuda_graph = "cpu", False
         if args.num_envs % args.num_minibatches:
@@ -1134,7 +1251,8 @@ if __name__ == "__main__":
     agent = Agent(envs, args.hidden, args.hold_bias, args.activation, args.first_gain, args.learned_std,
                   args.pedal_std_floor, args.steer_std_floor, args.std_max, args.encoder, args.conv_width,
                   args.conv_out, actor_dim=observation.ACTOR_DIM, body=args.body, res_blocks=args.res_blocks,
-                  recurrent=args.recurrent)  # rlpilot: hidden width, hold bias, encoder, body, memory; CPU
+                  recurrent=args.recurrent, attn_dim=args.attn_dim, attn_layers=args.attn_layers,
+                  attn_heads=args.attn_heads, mirror=args.mirror)  # rlpilot: hidden width, hold bias, encoder, body, memory; CPU
     learner = agent if device == cpu else copy.deepcopy(agent).to(device)  # rlpilot
     # rlpilot: fused Adam on CUDA (one kernel for every parameter instead of a dozen per tensor)
     use_graph = device.type == "cuda" and args.cuda_graph  # rlpilot
@@ -1311,10 +1429,13 @@ if __name__ == "__main__":
             ):
                 logs[f"4_driving/{k}"] = np.mean([x[k] for x in ended])
             racing = envs.unwrapped
-            if args.mistake_share > 0 and racing.random_starts:  # rlpilot: starts actually moved to a spot
-                logs["4_driving/spot_start_share"] = racing.spot_starts / racing.random_starts
-                logs["4_driving/mistake_share"] = racing.mistake_share
-                racing.spot_starts = racing.random_starts = 0
+            if (args.mistake_share > 0 or args.slow_share > 0) and racing.random_starts:  # rlpilot: starts moved
+                if args.mistake_share > 0:
+                    logs["4_driving/spot_start_share"] = racing.spot_starts / racing.random_starts
+                    logs["4_driving/mistake_share"] = racing.mistake_share
+                if args.slow_share > 0:
+                    logs["4_driving/slow_start_share"] = racing.slow_starts / racing.random_starts
+                racing.spot_starts = racing.slow_starts = racing.random_starts = 0
             for code, name in enumerate(ENDS):
                 logs[f"4_driving/end/{name}"] = np.mean([x["end"] == code for x in ended])
             backwards += [x["end"] not in FAILED for x in ended  # rlpilot: crashed starts facing backwards

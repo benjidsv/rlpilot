@@ -687,6 +687,18 @@ for base in ("m3-conv-priv", "obs-far"):
                  tag + "reach": VARIANTS[base] | {"obs-reach": True}}
 VARIANTS["obs-rms-both"] = VARIANTS["obs-rms-height"] | {"obs-reach": True}  # heights and time to reach together
 
+# 2026-12-07: the heights join the baseline (user: they don't hurt, maybe a little better): hb = obs-rms-height
+# (m3 + conv + privileged critic + heights and banking, running normalization), 12 seeds already. Next round, each
+# alone against it (docs/training-notes-2.md):
+HB = "obs-rms-height"
+VARIANTS |= {
+    # 30% of the starts (not grid, not mistake starts) 50-250 m before where the policy loses time vs its own pace
+    "hb-slow03": VARIANTS[HB] | {"slow-share": 0.3},
+    "hb-attn": VARIANTS[HB] | {"encoder": "attention"},  # transformer over the points instead of the conv
+    "hb-frame": VARIANTS[HB] | {"road-frame": "road"},  # road points along the road's direction, not the car's
+    "hb-mirror": VARIANTS[HB] | {"mirror": True},  # left / right mirror-equivariant policy and value
+}
+
 
 PREFIX = "sw"  # run names: <prefix>[<steps>m]-<variant> (--prefix; "pi" = post-interview runs)
 

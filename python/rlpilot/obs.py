@@ -49,6 +49,12 @@ banking / 0.5 m (spread 0.9, p99 4); with "rms": dz / 10 and banking / 1 m.
 Optional, `configure(reach=True)` (train.py --obs-reach, 2026-12-06): 1 channel, the time to reach each point at
 today's speed, s / max(speed, 5 m/s). Fixed scale: clipped to [-4, 20] s, / 5.
 
+Optional, `configure(frame="road")` (train.py --road-frame road, 2026-12-07): the road points in the road's frame
+instead of the car's: still from the car's position, but x along the road's direction at the car (the centreline from
+2 m behind to 2 m ahead) instead of the car's heading. A slide or a yaw then no longer swings the whole road ahead,
+far points most; the car's heading against the road and its offset stay in the car's inputs. "car" (default): the
+car's frame.
+
 Optional, `configure(privileged=True)` (train.py --critic-privileged, 2026-12-05): inputs the critic sees and the
 policy doesn't, appended last (the actor reads the first ACTOR_DIM): what a driver only senses roughly. Per wheel:
 the slip against the tyre's peak slip, the sideways and longitudinal slip speeds, the load, the share of the
@@ -108,6 +114,8 @@ HEIGHT = "none"
 ROAD_SCALES = ("rms", "fixed")
 ROAD_SCALE = "rms"
 REACH = False
+FRAMES = ("car", "road")
+FRAME = "car"
 BASE_CHANNELS = 4  # left x, left y, right x, right y: the channels every conv has (the encoder zero-inits the others)
 
 
@@ -125,15 +133,17 @@ def _history_names(history) -> list[str]:
 
 
 def configure(height: str = "none", fixed_gears: bool = False, step: float = 0.0, history=(),
-              privileged: bool = False, far=(), road_scale: str = "rms", reach: bool = False) -> None:
+              privileged: bool = False, far=(), road_scale: str = "rms", reach: bool = False,
+              frame: str = "car") -> None:
     """Set the optional inputs (before making envs or a policy): NAMES, DIM, FIXED, POINTS, CHANNELS, CAR_DIM,
     ACTOR_DIM, PRIV_DIM follow. fixed_gears: the gear one-hots and the shift cooldown skip the running normalization.
     step: 0 = the 21 BASE_POINTS (dense near the car); > 0 = evenly spaced points every step m from -20 to 300 m
     (train.py --lookahead-step, for the conv encoder: a conv wants an even grid; 5 m = 65 points). history: steps back
     of the car's dynamic inputs (module docstring). privileged: the critic's extra inputs, last. far: more points
-    beyond 300 m. road_scale: "rms" or "fixed". reach: the time-to-reach channel (module docstring)."""
+    beyond 300 m. road_scale: "rms" or "fixed". reach: the time-to-reach channel. frame: "car" or "road", the frame
+    of the road points (module docstring)."""
     global HEIGHT, NAMES, DIM, FIXED, POINTS, CHANNELS, HISTORY, PRIVILEGED, CAR_DIM, ACTOR_DIM, PRIV_DIM, ROAD_SCALE
-    global REACH
+    global REACH, FRAME
     history = tuple(int(k) for k in history)
     if any(k < 1 for k in history) or list(history) != sorted(set(history)):
         raise ValueError(f"history: increasing steps back >= 1, not {history}")
@@ -145,7 +155,9 @@ def configure(height: str = "none", fixed_gears: bool = False, step: float = 0.0
     far = np.array(sorted(float(d) for d in far), np.float64)
     if len(far) and far[0] <= 300:
         raise ValueError(f"far points: beyond 300 m, not {far.tolist()}")
-    ROAD_SCALE, REACH = road_scale, bool(reach)
+    if frame not in FRAMES:
+        raise ValueError(f"frame: one of {FRAMES}, not {frame!r}")
+    ROAD_SCALE, REACH, FRAME = road_scale, bool(reach), frame
     if step > 0:
         if 20 % step:
             raise ValueError(f"lookahead step {step}: must divide 20 (the grid must contain the car's own point)")
@@ -166,6 +178,48 @@ def configure(height: str = "none", fixed_gears: bool = False, step: float = 0.0
         FIXED[CAR_DIM:ACTOR_DIM] = True
 
 
+# mirror_map: the car's inputs whose sign flips in the left / right mirror image (lateral speed, yaw rate, lateral
+# acceleration, heading to the road, offset, the steering applied), and the critic's
+_MIRROR_FLIP = {"speed_y / 10", "yaw_rate / 2", "accel_y / 10", "angle / pi", "to_middle / half width", "steer command"}
+_MIRROR_WHEEL = {"FR": "FL", "FL": "FR", "RR": "RL", "RL": "RR"}
+
+
+def _mirror_name(name: str) -> tuple[str, float]:
+    """The input that `name` becomes in the left / right mirror image, and the sign it takes."""
+    base, at = (name.rsplit(" @", 1) + [""])[:2]
+    tail = f" @{at}" if at else ""
+    if base in _MIRROR_FLIP:  # the car's inputs and their history (" @-k")
+        return name, -1.0
+    for a, b in (("left ", "right "), ("right ", "left ")):  # the edges and their heights: swap sides
+        if base.startswith(a):
+            other = b + base[len(a):] + tail
+            return other, -1.0 if (" y /" in base) else 1.0  # y (left of the car) also changes sign
+    if base.startswith("banking"):  # left height - right height
+        return name, -1.0
+    if base.split(" ")[0] in _MIRROR_WHEEL:  # the critic's per-wheel inputs: the other side's wheel
+        w, rest = base.split(" ", 1)
+        return f"{_MIRROR_WHEEL[w]} {rest}{tail}", -1.0 if rest.startswith("side slip") else 1.0
+    if base.startswith("bot offset"):
+        return name, -1.0
+    for a, b in (("runoff left", "runoff right"), ("runoff right", "runoff left")):
+        if base.startswith(a):
+            return b + base[len(a):] + tail, 1.0
+    return name, 1.0  # speed, accelerations along / up, rpm, gears, pedal, heights, time to reach, damage...
+
+
+def mirror_map() -> tuple[np.ndarray, np.ndarray]:
+    """The left / right mirror image of an observation as (perm, sign) over NAMES: mirrored = sign * obs[..., perm].
+    Its own inverse. Every input maps to one input of the same scale, so with the running normalization's statistics
+    made symmetric (train.NormalizeObservation with mirror) it also holds for normalized observations (2026-12-07)."""
+    index = {n: i for i, n in enumerate(NAMES)}
+    perm, sign = np.arange(len(NAMES)), np.ones(len(NAMES), np.float32)
+    for i, n in enumerate(NAMES):
+        other, sg = _mirror_name(n)
+        perm[i], sign[i] = index[other], sg
+    assert (perm[perm] == np.arange(len(NAMES))).all() and (sign * sign[perm] == 1).all()
+    return perm, sign
+
+
 def observe(raw: np.ndarray, track: np.ndarray, controls: Controls, table: TrackTable,
             history: np.ndarray | None = None) -> np.ndarray:
     """raw [n, OBS_DIM] (shm rows), track [n] (index in table.tracks) -> observations [n, DIM] (float32).
@@ -184,6 +238,10 @@ def observe(raw: np.ndarray, track: np.ndarray, controls: Controls, table: Track
     s = raw[:, F["dist_from_start"]].astype(np.float64)[:, None] + POINTS[None, :]
     world = table.at(track, s, ("left_x", "left_y", "right_x", "right_y", "left_z", "right_z"))  # [n, k, 6]
     x, y, yaw = (raw[:, F[k]].astype(np.float64)[:, None] for k in ("pos_x", "pos_y", "yaw"))
+    if FRAME == "road":  # x along the centreline's direction at the car (from 2 m behind to 2 m ahead)
+        ends = table.at(track, s[:, POINTS == 0] + np.array([[-2.0, 2.0]]), ("left_x", "left_y", "right_x", "right_y"))
+        mid = 0.5 * (ends[..., 0:2] + ends[..., 2:4])  # [n, 2, xy]
+        yaw = np.arctan2(mid[:, 1, 1] - mid[:, 0, 1], mid[:, 1, 0] - mid[:, 0, 0])[:, None]
     c, si = np.cos(yaw), np.sin(yaw)
     edges = []
     fixed = ROAD_SCALE == "fixed"

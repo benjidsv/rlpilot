@@ -62,9 +62,9 @@ class Driver:
                 return self.agent.act_deterministic(x).numpy()
             if self.agent.recurrent:
                 raise NotImplementedError("Driver's sample / hazard shift modes with a recurrent policy")
-            h = self.agent.actor_features(x)
-            mean = self.agent.actor_mean(h).numpy()
-            p = torch.softmax(self.agent.shift_logits(h), 1)
+            mean, logits = self.agent.actor_outputs(x)
+            mean = mean.numpy()
+            p = torch.softmax(logits, 1)
         if self.mode == "sample":
             shift = torch.multinomial(p, 1, generator=self.gen)[:, 0].numpy()
         else:
@@ -89,7 +89,8 @@ def load_agent(path: Path):
                   history=ckpt["args"].get("obs_history", ()),
                   privileged=ckpt["args"].get("critic_privileged", False),
                   far=ckpt["args"].get("lookahead_far", ()), road_scale=ckpt["args"].get("road_scale", "rms"),
-                  reach=ckpt["args"].get("obs_reach", False))  # its inputs
+                  reach=ckpt["args"].get("obs_reach", False),
+                  frame=ckpt["args"].get("road_frame", "car"))  # its inputs
     controls.configure(ckpt["args"].get("gearbox", "manual"), ckpt["args"].get("auto_upshift", 0.92))  # who shifted
     space = types.SimpleNamespace(single_observation_space=gym.spaces.Box(-np.inf, np.inf, (obs.DIM,), np.float32))
     agent = Agent(space, ckpt["args"]["hidden"], activation=ckpt["args"].get("activation", "tanh"),
@@ -99,7 +100,9 @@ def load_agent(path: Path):
                   std_max=ckpt["args"].get("std_max", 0.0), encoder=ckpt["args"].get("encoder", "mlp"),
                   conv_width=ckpt["args"].get("conv_width", 32), conv_out=ckpt["args"].get("conv_out", 128),
                   actor_dim=obs.ACTOR_DIM, body=ckpt["args"].get("body", "mlp"),
-                  res_blocks=ckpt["args"].get("res_blocks", 2), recurrent=ckpt["args"].get("recurrent", "none"))
+                  res_blocks=ckpt["args"].get("res_blocks", 2), recurrent=ckpt["args"].get("recurrent", "none"),
+                  attn_dim=ckpt["args"].get("attn_dim", 32), attn_layers=ckpt["args"].get("attn_layers", 2),
+                  attn_heads=ckpt["args"].get("attn_heads", 4), mirror=ckpt["args"].get("mirror", False))
     agent.load_state_dict(ckpt["agent"])
     agent.eval()
     mean, std = ckpt["obs_mean"], np.sqrt(ckpt["obs_var"] + ckpt["epsilon"])

@@ -55,7 +55,9 @@ class RacingEnv(VectorEnv):
                  idle_cost: float = 0.0, wrong_way_cost: float = 0.0, heading_potential: float = 0.0,
                  heading_pure: bool = True, heading_best: float = 0.0, gamma: float = 0.995,
                  mistake_share: float = 0.0, mistake_back: tuple[float, float] = (50.0, 400.0),
-                 mistake_memory: int = 32, mistake_scrape_weight: float = 1.0, client_spin_us: int = 0):
+                 mistake_memory: int = 32, mistake_scrape_weight: float = 1.0, client_spin_us: int = 0,
+                 slow_share: float = 0.0, slow_back: tuple[float, float] = (50.0, 250.0), slow_bin: float = 25.0,
+                 slow_halflife: float = 20000.0):
         """tracks: one per worker. start_fn(env indices) -> their next Starts (default: random training starts).
         retry_fn(env indices, attempt) -> replacements for starts whose first observation wasn't finite (default: new
         random starts, then the grid). max_distance: one for all envs, or an array [n] the caller may update
@@ -68,7 +70,11 @@ class RacingEnv(VectorEnv):
         mistake_scrape_weight: a remembered spot is picked with probability proportional to its weight: 1 for a spin
         or an off (backwards, far off), this for a wall contact alone (a contact that turns into a spin within the
         same 100 m is upgraded to 1). 1 = every onset alike (the 2026-12-03 behaviour, same random stream). progress_units: "metres", or "bot_seconds": each metre pays REF_SPEED / the bot's speed
-        there, so a second at the bot's pace pays the same everywhere (and a metre at REF_SPEED as much as in metres)."""
+        there, so a second at the bot's pace pays the same everywhere (and a metre at REF_SPEED as much as in metres).
+        slow_share: share of the random starts (not on the grid, not already moved by mistake_share) placed slow_back m
+        (uniform) before a stretch of road where the policy loses time lately: _slow_weights. 0 = off (the random
+        stream is then the same as before). slow_bin: m per stretch; slow_halflife: env steps (vector steps) over which
+        the time measured halves its weight, so the weights follow the current policy."""
         self.track_names = sorted(set(tracks))
         self.table = TrackTable([Track.load(t) for t in self.track_names])
         self.track = np.array([self.track_names.index(t) for t in tracks], np.int64)  # per env, index in track_names
@@ -109,7 +115,14 @@ class RacingEnv(VectorEnv):
         self.mistake_scrape_weight = mistake_scrape_weight
         self._spot_last: list = [None] * n  # per env: its episode's latest entry (upgraded if the scrape turns serious)
         self._spot_kind = np.isin(np.arange(len(K)), [K[k] for k in ("grid", "nominal", "mild", "perturbed")])
-        self.spot_starts = self.random_starts = 0  # counters (train.py logs their ratio)
+        self.spot_starts = self.slow_starts = self.random_starts = 0  # counters (train.py logs their ratios)
+        # --slow-share: per stretch of slow_bin m, all tracks end to end, the policy's seconds through it and the bot's
+        # seconds for the same metres (decayed by slow_halflife), from in-control driving (_slow_record)
+        self.slow_share, self.slow_back, self.slow_bin = slow_share, tuple(slow_back), slow_bin
+        bins = np.ceil(self.table.length / slow_bin).astype(np.int64)
+        self._slow_off = np.concatenate([[0], np.cumsum(bins)])  # track i's stretches: _slow_off[i]:_slow_off[i + 1]
+        self._slow_car, self._slow_bot = np.zeros(self._slow_off[-1]), np.zeros(self._slow_off[-1])
+        self._slow_decay = 0.5 ** (1.0 / slow_halflife)
         self._spot_at = np.full(n, -np.inf)  # m into the episode of its last remembered onset (one per 100 m: a spin
                                              # scraping a wall is one mistake, not six)
         self.starts = draw(np.zeros(n, np.int64), self.track, np.zeros(n), self.table, self._rng)  # current, per env
@@ -168,19 +181,26 @@ class RacingEnv(VectorEnv):
     def _random_starts(self, idx: np.ndarray) -> Starts:
         s = self._rng.uniform(0, self.table.length[self.track[idx]])
         kinds = train_kinds(len(idx), self._rng, self.crashed_share)
+        moved = np.zeros(len(idx), bool)
         if self.mistake_share > 0:
-            s = self._at_spots(idx, kinds, s)
+            s, moved = self._at_spots(idx, kinds, s)
+        if self.slow_share > 0:
+            s = self._at_slow(idx, kinds, s, moved)
+        if self.mistake_share > 0 or self.slow_share > 0:
+            self.random_starts += len(idx)
         return draw(kinds, self.track[idx], s, self.table, self._rng)
 
-    def _at_spots(self, idx: np.ndarray, kinds: np.ndarray, s: np.ndarray) -> np.ndarray:
+    def _at_spots(self, idx: np.ndarray, kinds: np.ndarray, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """--mistake-share: move a share of the starts to mistake_back m before a remembered loss of control on
-        their track (grid starts stay on the grid; a track with none remembered yet keeps its uniform s)."""
+        their track (grid starts stay on the grid; a track with none remembered yet keeps its uniform s). Returns the
+        new s and which starts moved."""
         pick = self._rng.random(len(idx)) < self.mistake_share
         back = self._rng.uniform(*self.mistake_back, len(idx))
-        s = s.copy()
+        s, moved = s.copy(), np.zeros(len(idx), bool)
         for j, e in enumerate(idx):
             spots = self._spots[self.track[e]]
             if pick[j] and spots and kinds[j] != K["grid"]:
+                moved[j] = True
                 if self.mistake_scrape_weight == 1.0:
                     k = int(self._rng.integers(len(spots)))
                 else:  # --mistake-scrape-weight: spins and offs first
@@ -188,8 +208,54 @@ class RacingEnv(VectorEnv):
                     k = int(self._rng.choice(len(spots), p=w / w.sum()))
                 s[j] = spots[k][0] - back[j]
                 self.spot_starts += 1
-        self.random_starts += len(idx)
+        return s, moved
+
+    def slow_weights(self, track: int) -> np.ndarray:
+        """--slow-share: per stretch of `track`, the seconds the policy loses there beyond its own pace against the
+        bot on the rest of the track: max(car - R x bot, 0), R = the track's car / bot seconds. The agent is faster
+        than the bot on most of the road, so this picks where it does worst relative to itself, not merely where it's
+        slower than the bot. Stretches measured over less than 0.5 bot-seconds (in all, decayed) count 0."""
+        car, bot = (a[self._slow_off[track]:self._slow_off[track + 1]] for a in (self._slow_car, self._slow_bot))
+        if bot.sum() <= 0:
+            return np.zeros_like(bot)
+        excess = car - car.sum() / bot.sum() * bot
+        return np.where(bot >= 0.5, np.maximum(excess, 0.0), 0.0)
+
+    def _at_slow(self, idx: np.ndarray, kinds: np.ndarray, s: np.ndarray, moved: np.ndarray) -> np.ndarray:
+        """--slow-share: move a share of the starts (not grid ones, not ones already at a mistake spot) to slow_back
+        m before a stretch picked with probability proportional to slow_weights; a track with no weight yet keeps
+        its uniform s."""
+        pick = self._rng.random(len(idx)) < self.slow_share
+        back = self._rng.uniform(*self.slow_back, len(idx))
+        at = self._rng.random(len(idx))  # where in the stretch
+        s = s.copy()
+        for j, e in enumerate(idx):
+            if not pick[j] or moved[j] or kinds[j] == K["grid"]:
+                continue
+            w = self.slow_weights(int(self.track[e]))
+            if w.sum() <= 0:
+                continue
+            b = int(self._rng.choice(len(w), p=w / w.sum()))
+            s[j] = (b + at[j]) * self.slow_bin - back[j]
+            self.slow_starts += 1
         return s
+
+    def _slow_record(self, raw: np.ndarray, on: np.ndarray, progress: np.ndarray) -> None:
+        """--slow-share, each step: the seconds of in-control driving (no loss of control yet this episode, past the
+        first 150 m of the episode, a start that isn't crashed or disturbed) and the bot's seconds for the same
+        metres, added to the stretch the car is in."""
+        self._slow_car *= self._slow_decay
+        self._slow_bot *= self._slow_decay
+        ok = on & ~self._lost & (self.reward.raced >= 150.0) & self._spot_kind[self.starts.kind] & (progress > 0)
+        e = np.flatnonzero(ok)
+        if not len(e):
+            return
+        s = np.mod(raw[e, F["dist_from_start"]].astype(np.float64), self.table.length[self.track[e]])
+        v_bot = self.table.at(self.track[e], s[:, None], "bot_speed")[:, 0]
+        b = self._slow_off[self.track[e]] + np.minimum((s // self.slow_bin).astype(np.int64),
+                                                       self._slow_off[self.track[e] + 1] - self._slow_off[self.track[e]] - 1)
+        np.add.at(self._slow_car, b, self.dt)
+        np.add.at(self._slow_bot, b, progress[e] / np.maximum(v_bot, 5.0))
 
     def _random_retry(self, idx: np.ndarray, attempt: int) -> Starts:
         """Rare launches come back non-finite (probably a car corner placed past a barrier): redraw, then the grid."""
@@ -384,6 +450,7 @@ class RacingEnv(VectorEnv):
         if bad.any():
             self._sim_error(np.flatnonzero(bad))
         raw = self._raw
+        raced_before = self.reward.raced.copy() if self.slow_share > 0 else None
 
         reward, terminated, reason = self.reward.step(raw, on)
         if self._sim_failed.any():  # no reward, no penalty: the episode just ends, on its last finite state
@@ -422,6 +489,8 @@ class RacingEnv(VectorEnv):
                     self._spot_last[e], self._spot_at[e] = entry, self.reward.raced[e]
                 elif self._spot_last[e] is not None:  # the same mistake getting worse: a scrape that became a spin
                     self._spot_last[e][1] = max(self._spot_last[e][1], w)
+        if self.slow_share > 0:  # before this step's loss is added: the step that lost control doesn't count
+            self._slow_record(raw, on & ~lost, self.reward.raced - raced_before)
         self._lost |= lost & on
         self._lost_count += self.reward.onset
         self._damage += self.reward.d_damage
