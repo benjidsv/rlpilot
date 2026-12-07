@@ -477,6 +477,8 @@ threads), update on MPS 12.3k, old spin values 12.7k (so spin 0 is right here to
 
 ## 9. Next (planned)
 
+(Superseded: see section 10 and [training-notes-2.md](training-notes-2.md).)
+
 - give more workers to the tracks with more spots (the other way to spend samples where they matter)
 
 **Observation**
@@ -488,6 +490,55 @@ threads), update on MPS 12.3k, old spin values 12.7k (so spin 0 is right here to
 
 **Speed** (2026-12-05): a 20M run takes 22 min on the desktop (was 35), 3 seeds at once ~27 min; heavy or
 recurrent models go to the desktop. Details, settings per machine and what's left: [speed.md](speed.md).
+
+## 10. Architecture round (2026-12-05 night to 12-06)
+
+Asked (user, 2026-12-05): fewer incidents / more clean drives first, then pace, by changing the network rather than
+the reward. 6 seeds per arm, 20M steps, the m3 settings otherwise. Desktop arms (prefix `dk20m-`) ran 3 at once
+against a desktop m3 control; Mac arms (`tr20m-`) 2 at once against the 6 Mac m3 seeds.
+
+**Code** (git worktree `.wt/arch`, branch `arch`, uncommitted; to move into the main tree): protocol 10 (tyre slip /
+load / force / grip fields in the worker), `obs.configure(history=, privileged=)`, train.py `--critic-privileged`,
+`--obs-history`, `--body residual --res-blocks`, `--recurrent lstm` (truncated BPTT over the 256-step rollout,
+minibatches = groups of envs, state reset where an episode starts; evals through `StatefulPolicy`),
+`scripts/analysis/arm_table.py` (per-run final drives metrics, arm means, permutation p vs a control).
+
+| arm | flags | seeds | gap tr mean / median | losses /100km tr | losses va | clean tr | min/run | verdict |
+|---|---|---|---|---|---|---|---|---|
+| **conv + privileged critic** | `--encoder conv --critic-privileged` | 6 (Mac) | **+5.5 / +5.5** | **9.6** | **1.0** | **0.71** | 32 desktop | best |
+| **conv** | `--encoder conv` | 6 | +5.2 / +5.1 | 11.1 | 2.6 | 0.68 | 32 | new baseline |
+| conv5 | + `--lookahead-step 5` (65 points) | 6 | +5.2 / +5.1 | 10.5 | 2.5 | 0.71 | 37 | = conv, learns faster early |
+| conv + history | + `--obs-history 1 3 7 15` | 6 (2 Mac, 4 desktop) | +5.2 / +5.4 | 12.7 | 2.4 | 0.62 | 35 | no gain over conv |
+| m3 control | | 12 (6 + 6) | +0.3 / +1.9 | 15.2 | 3.5 | 0.63 | 33 | |
+| LSTM | `--recurrent lstm` (256) | 6 | +3.9 / +4.2 | 16.2 | 6.1 | 0.57 | 95 | pace only, 3x the time |
+| residual MLP | `--body residual --hidden 512 --res-blocks 2` | 6 | +2.5 / +2.3 | 17.1 | 5.2 | 0.57 | 46 | no |
+| privileged critic (MLP) | `--critic-privileged` | 6 | -2.6 / +2.5 | 15.1 | 3.9 | 0.62 | 31 | no (s2 collapsed to -29%) |
+| gamma 0.998 | `--gamma 0.998` | 6 (Mac) | +0.1 / -0.2 | 15.3 | 6.1 | 0.60 | 41 Mac | no |
+| history (MLP) | `--obs-history 1 3 7 15` | 6 | +1.0 / +2.0 | 19.4 | 8.8 | 0.55 | 31 | worse |
+| lambda 0.98 | `--gae-lambda 0.98` | 6 (Mac) | +1.7 / +2.1 | 19.5 | 8.8 | 0.54 | 41 Mac | worse |
+
+- **Machines agree.** Desktop m3 vs Mac m3: p 0.53 (pace) / 0.86 (losses), so the two controls pool (12 seeds) and
+  arms compare across machines (conv-priv on the Mac vs conv on the desktop). Same seed on the two machines is not the
+  same run.
+- **m3 is bimodal.** 3 of 12 control seeds (Mac s4, desktop s2 and s4) settle slow and safe at -6 to -7% with 11-14
+  losses; the other 9 sit at +1.5 to +4.5. A 6-seed mean depends on how many slow seeds it draws: compare medians on
+  pace. None of the 24 conv seeds (4 arms) went slow; the MLP arms still produce them (priv s2 -29%, hist s1 -6.5).
+- **The conv encoder is the gain** (vs the desktop control: p 0.001 pace, 0.008 losses). conv and conv5 end equal,
+  so it's the encoder, not the denser lookahead; conv5 is ahead early (+2.1 vs -1.2 at 6M). Even on the 21 uneven
+  points. As fast as the MLP on the desktop's GPU; on the Mac's CPU a conv run took ~150 min per pair (2.3k steps/s).
+- **The privileged critic helps on the conv, not on the MLP**: conv-priv vs conv losses 9.6 vs 11.1 (p 0.09), val
+  1.0 vs 2.6 (3 seeds with none). The user (W&B): explained variance a bit higher and dips less, gain mild.
+- **Memory doesn't pay at 20M.** LSTM: fastest pace early (+0.7 at 6M vs -6.1 control, -1.2 conv), plateaus ~+3.5
+  from 12M; losses stay ~29 until 14M then drop late; its losses swing twice the control's between checkpoints (sd
+  4.8 vs 2.0 over 12-20M). Frame history: neutral on conv, worse on the MLP.
+- **Bigger body (residual, 8.5M parameters), gamma, lambda: no.** What moved the numbers is how the road ahead is read.
+
+Incidents: the desktop queue waited on a pid that was the tmux server (never exits): relaunched by hand. The first
+LSTM attempt crashed at its first eval (the drives grid has 38 envs, the suite 48: the policy kept a 48-env memory;
+fixed in StatefulPolicy). A Windows Update reboot at 05:46 killed the first MLP-history attempt (rerun 12-06).
+Failed attempts are in `.wt/arch/runs/failed/` on each machine.
+
+**Next**: the observation round, plan in [training-notes-2.md](training-notes-2.md).
 
 ## Runs
 
