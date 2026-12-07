@@ -303,3 +303,19 @@ Built (all off by default; old checkpoints load unchanged):
 - Sweep variants: `hb-slow03`, `hb-attn`, `hb-frame`, `hb-mirror`. Smoke on the Mac (150k steps, all four at once):
   trains, checkpoints load in eval.py. Mac CPU: 1.0k steps/s with attention + mirror (the update 80% of it); the
   desktop's speed is still to measure.
+
+### Runs (12-07 13:14-17:18, desktop, stopped early: desktop needed)
+
+Against hb (`obs-rms-height`, 12 seeds). Queue `runs/sweep/dk-queue9.sh` (resume: rerun it, finished runs are skipped;
+the 3 cut runs are in `runs/failed/stopped-*`).
+
+| arm | n | gap tr (mean / median) | losses /100km tr / va | clean tr | speed (3 at once) |
+|---|---|---|---|---|---|
+| hb (baseline) | 12 | +6.0 / +6.2 | 9.2 / 1.5 | 0.71 | ~9.5k steps/s |
+| hb-slow03 (time-lost starts) | 7 | +6.0 / +6.3 | 10.1 / 1.1 | 0.68 | ~8k |
+| hb-attn (attention encoder) | 6 | +3.5 / +3.7 | 15.4 / 9.4 | 0.60 | ~6.5k |
+
+- **Attention: clearly worse at 20M**, every seed: 2.5 points slower, 70% more losses, validation losses 9.4 vs 1.5
+  (p 0.999 / 1.0). It may learn slower rather than worse, but at our budget it loses, and costs 30% more time. Dropped.
+- **Time-lost starts: no measurable effect** at 7 seeds: pace and losses level (p 0.57 / 0.71). An effect of a few
+  percent would need the remaining 5 seeds or more.
