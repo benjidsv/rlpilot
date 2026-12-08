@@ -355,3 +355,11 @@ losses 10.2 / 1.0 va, clean 0.69 (p 0.79 / 0.73 against hb). Dropped as a defaul
 hb against hb + mirror on a full 100M schedule (`hb-long`, `hb-mirror-long`: the same variants, learning rate decayed
 over 100M), 2 seeds each, 3 at once (`runs/sweep/dk-queue11.sh`, tmux `hb11`). Question: does the mirror's +1.7 hold
 once both have had the full run (finished 20M runs are ~1.3% slower than 100M ones)?
+
+Two false starts: at 03:35 the 3 runs ran the desktop out of memory at ~22M (04:44, OOM killer; tmux went with it), and
+again on the relaunch at 09:14 (stopped before it). The simulator workers keep ~0.18 MB per in-process race restart
+(measured: 200 resets, 4 workers) and were only replaced every 2000 resets: a training worker resets every ~4 s, so
+they grew ~3 MB a minute, and the eval's workers (kept up between evals) more slowly; 402 workers reached 24 GB of the
+26. 20M runs never got that far. Now `--recycle-resets` (train.py, env.RECYCLE_RESETS, the eval's envs included); the
+long variants use 100: memory flat at 10-12 GB, workers under 50 MB, a respawn takes 0.15 s, steps/s unchanged
+(9.5k per run). Relaunched 09:31; the first 3 done ~12:20, the 4th alone after.

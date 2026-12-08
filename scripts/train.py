@@ -27,6 +27,7 @@ from tqdm import tqdm  # rlpilot
 import wandb
 
 from rlpilot import controls, evaluate, obs as observation  # rlpilot
+import rlpilot.env  # rlpilot
 from rlpilot.env import ENDS, FAILURES, RacingEnv  # rlpilot
 from rlpilot.reward import COMPONENTS  # rlpilot
 from rlpilot.starts import KINDS  # rlpilot
@@ -352,6 +353,9 @@ class Args:
     the desktop, and much faster with several runs at once; was 50)"""
     client_spin_us: int = 0
     """the trainer: µs of busy-waiting for each worker's answer before sleeping (was 1000)"""
+    recycle_resets: int = 2000
+    """resets before a worker (training or eval) is replaced by a fresh process: the engine keeps ~0.2 MB per race
+    restart (env.RECYCLE_RESETS). 2000 let 3 runs at once fill the desktop's 26 GB at ~22M steps; long runs use less"""
 
     # to be filled in runtime
     batch_size: int = 0
@@ -1202,6 +1206,7 @@ if __name__ == "__main__":
     observation.configure(args.obs_height, args.fixed_gear_inputs, args.lookahead_step, args.obs_history,
                           args.critic_privileged, args.lookahead_far, args.road_scale, args.obs_reach,
                           args.road_frame)  # rlpilot: before any env or policy
+    rlpilot.env.RECYCLE_RESETS = args.recycle_resets  # rlpilot: before any env, the eval's included
     if args.recurrent != "none":  # rlpilot: the graphs have no state, and minibatches are whole envs
         args.rollout_device, args.cuda_graph = "cpu", False
         if args.num_envs % args.num_minibatches:
