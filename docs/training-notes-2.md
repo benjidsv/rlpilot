@@ -319,3 +319,33 @@ the 3 cut runs are in `runs/failed/stopped-*`).
   (p 0.999 / 1.0). It may learn slower rather than worse, but at our budget it loses, and costs 30% more time. Dropped.
 - **Time-lost starts: no measurable effect** at 7 seeds: pace and losses level (p 0.57 / 0.71). An effect of a few
   percent would need the remaining 5 seeds or more.
+
+### Runs (12-07 20:32 to 12-08 01:22, desktop): road frame and mirror
+
+Queue `runs/sweep/dk-queue10.sh`, 12 seeds each, 3 at once, against hb (same 12 seeds).
+
+| arm | n | gap tr (mean / median) | losses /100km tr / va | clean tr | p losses lower | p gap higher | minutes per run |
+|---|---|---|---|---|---|---|---|
+| hb (baseline) | 12 | +6.0 / +6.2 | 9.2 / 1.5 | 0.71 | | | 34-36 |
+| hb-mirror | 12 | +7.7 / +7.8 | 8.0 / 0.3 | 0.75 | 0.17 | 0.000 | 34-35 |
+| hb-frame (road-aligned frame) | 12 | +1.7 / +1.7 (11 seeds) | 14.6 / 5.6 (11 seeds) | 0.58 | 0.996 | 0.000 | 34-37 |
+
+- **Mirror: faster on every seed**, +7.7 against +6.0 (all 12 mirror seeds between +6.7 and +8.3, hb between +5.0 and
+  +6.8). Losses a bit lower (8.0 vs 9.2, not significant), and validation losses 0.3 against 1.5: 11 of 12 seeds drive
+  the validation tracks with no loss at all (hb: 7 of 12). Free in wall-clock: runs take as long as hb's (the sim
+  dominates; the doubled network work doesn't show).
+- **Road frame: clearly worse**: 4 points slower, ~60% more losses, and seed 12 never learned to drive (completion
+  0.02; the other 11 seeds' means given above). Pointing the road along the centreline takes away the car's heading
+  from the points' geometry, which the conv seems to use more than the single heading input. Dropped.
+
+Then the last 5 time-lost seeds (8-12), done 02:26. **Time-lost starts at 12 seeds: still nothing**: gap +5.9 / +6.1,
+losses 10.2 / 1.0 va, clean 0.69 (p 0.79 / 0.73 against hb). Dropped as a default; the code stays (off).
+
+### Round summary (12-08)
+
+| arm (each alone on hb) | verdict |
+|---|---|
+| mirror-equivariant policy | **kept**: +1.7 points of pace on every seed, validation almost loss-free, no time cost |
+| time-lost starts | no effect at 12 seeds |
+| attention encoder | worse (slower, more losses), 30% slower to train |
+| road-aligned frame | worse; one seed of 12 never learned |
