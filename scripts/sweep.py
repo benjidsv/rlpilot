@@ -698,6 +698,9 @@ VARIANTS |= {
     "hb-frame": VARIANTS[HB] | {"road-frame": "road"},  # road points along the road's direction, not the car's
     "hb-mirror": VARIANTS[HB] | {"mirror": True},  # left / right mirror-equivariant policy and value
 }
+# 2026-12-08: the 100M check (does the mirror's edge hold over a full run?): the same pair on a 100M schedule
+VARIANTS |= {"hb-long": VARIANTS[HB] | {"anneal-timesteps": 100_000_000},
+             "hb-mirror-long": VARIANTS["hb-mirror"] | {"anneal-timesteps": 100_000_000}}
 
 
 PREFIX = "sw"  # run names: <prefix>[<steps>m]-<variant> (--prefix; "pi" = post-interview runs)

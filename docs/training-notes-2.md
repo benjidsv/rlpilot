@@ -349,3 +349,9 @@ losses 10.2 / 1.0 va, clean 0.69 (p 0.79 / 0.73 against hb). Dropped as a defaul
 | time-lost starts | no effect at 12 seeds |
 | attention encoder | worse (slower, more losses), 30% slower to train |
 | road-aligned frame | worse; one seed of 12 never learned |
+
+### Next: the 100M check (launched 12-08 03:35, desktop)
+
+hb against hb + mirror on a full 100M schedule (`hb-long`, `hb-mirror-long`: the same variants, learning rate decayed
+over 100M), 2 seeds each, 3 at once (`runs/sweep/dk-queue11.sh`, tmux `hb11`). Question: does the mirror's +1.7 hold
+once both have had the full run (finished 20M runs are ~1.3% slower than 100M ones)?
