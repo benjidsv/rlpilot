@@ -363,3 +363,17 @@ they grew ~3 MB a minute, and the eval's workers (kept up between evals) more sl
 26. 20M runs never got that far. Now `--recycle-resets` (train.py, env.RECYCLE_RESETS, the eval's envs included); the
 long variants use 100: memory flat at 10-12 GB, workers under 50 MB, a respawn takes 0.15 s, steps/s unchanged
 (9.5k per run). Relaunched 09:31; the first 3 done ~12:20, the 4th alone after.
+
+Result (queue over 14:20):
+
+| 100M | seed | gap tr / va | losses /100km tr / va | clean tr / va |
+|---|---|---|---|---|
+| hb-long | 1 | +7.9 / +7.6 | 7.1 / 0.9 | 0.72 / 0.96 |
+| hb-long | 2 | +7.3 / +6.9 | 5.0 / 4.7 | 0.84 / 0.83 |
+| hb-mirror-long | 1 | +8.9 / +8.5 | 6.1 / 0.9 | 0.74 / 0.96 |
+| hb-mirror-long | 2 | +8.9 / +8.4 | 4.0 / 0.0 | 0.84 / 1.00 |
+
+**The mirror's edge holds at 100M**: +8.9 against +7.6 (both mirror seeds ahead of both hb seeds, on training and
+validation tracks), losses 5.1 against 6.1, validation losses 0.4 against 2.8. The gap narrows a little (1.3 points,
+1.7 at 20M); both gain ~1.5-3 points from the longer schedule. 2 seeds a side: a direction, not a measurement, but it
+agrees with the 12-seed 20M result.
