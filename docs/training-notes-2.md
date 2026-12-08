@@ -377,3 +377,11 @@ Result (queue over 14:20):
 validation tracks), losses 5.1 against 6.1, validation losses 0.4 against 2.8. The gap narrows a little (1.3 points,
 1.7 at 20M); both gain ~1.5-3 points from the longer schedule. 2 seeds a side: a direction, not a measurement, but it
 agrees with the 12-seed 20M result.
+
+### Round closed (12-08, user)
+
+**New baseline: hm = `hb-mirror`** (m3 + conv + privileged critic + heights and banking, running normalization,
+mirror-equivariant policy and value; `HM` in sweep.py). Its controls: `dk20m-hb-mirror` 1-12 at 20M (+7.7, losses
+8.0 / 0.3) and `dk100m-hb-mirror-long` 1-2 at 100M (+8.9, losses 5.1 / 0.4). Dropped this round: attention encoder,
+road-aligned frame, time-lost starts (code kept, off). Long runs need `--recycle-resets 100` (the `LONG` settings in
+sweep.py) to fit 3 at once on the desktop.

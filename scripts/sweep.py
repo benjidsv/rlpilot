@@ -703,6 +703,10 @@ VARIANTS |= {
 LONG = {"anneal-timesteps": 100_000_000, "recycle-resets": 100}
 VARIANTS |= {"hb-long": VARIANTS[HB] | LONG, "hb-mirror-long": VARIANTS["hb-mirror"] | LONG}
 
+# 2026-12-08, round closed (user): the mirror joins the baseline. hm = hb-mirror (heights + mirror-equivariant policy);
+# its controls: dk20m-hb-mirror 1-12 (20M), dk100m-hb-mirror-long 1-2 (100M)
+HM = "hb-mirror"
+
 
 PREFIX = "sw"  # run names: <prefix>[<steps>m]-<variant> (--prefix; "pi" = post-interview runs)
 
