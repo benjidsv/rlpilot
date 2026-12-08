@@ -38,10 +38,11 @@ ENDS = FAILURES + ("time_limit", "distance")  # end codes of info["episode_end"]
 START_RETRIES = 4  # new draws for a start whose first observation isn't finite (rare launches); then the grid
 REF_SPEED = 40.0   # m/s: progress_units="bot_seconds" pays a metre at this bot speed like a metre (the bot averages
                    # 39.3 m/s over the training road), so the costs keep their size against progress
-# resets before a worker is replaced by a fresh process (Client.respawn): the engine keeps ~0.2 MB per in-process race
-# restart. At 2000, a worker grew to ~400 MB: 3 runs at once (402 workers, training and eval) filled the desktop's 26 GB
-# at ~22M steps (2026-12-08). train.py sets it (--recycle-resets) before any env is built, the eval's included.
-RECYCLE_RESETS = 2000
+# resets before a worker is replaced by a fresh process (Client.respawn): the engine keeps ~0.18 MB per in-process race
+# restart. At 2000 (the default until 2026-12-08), a worker grew to ~400 MB: 3 runs at once (402 workers, training and
+# eval) filled the desktop's 26 GB at ~22M steps. At 100: workers under 50 MB, a respawn 0.15 s, no visible cost in
+# steps/s. train.py sets it (--recycle-resets) before any env is built, the eval's included.
+RECYCLE_RESETS = 100
 NEAR_START = 50.0  # m: an episode that fails without ever getting this far down the road led nowhere (start too hard?)
 
 

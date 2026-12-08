@@ -353,9 +353,10 @@ class Args:
     the desktop, and much faster with several runs at once; was 50)"""
     client_spin_us: int = 0
     """the trainer: µs of busy-waiting for each worker's answer before sleeping (was 1000)"""
-    recycle_resets: int = 2000
-    """resets before a worker (training or eval) is replaced by a fresh process: the engine keeps ~0.2 MB per race
-    restart (env.RECYCLE_RESETS). 2000 let 3 runs at once fill the desktop's 26 GB at ~22M steps; long runs use less"""
+    recycle_resets: int = 100
+    """resets before a worker (training or eval) is replaced by a fresh process: the engine keeps ~0.18 MB per race
+    restart (env.RECYCLE_RESETS). 2000 (the default until 2026-12-08) let 3 runs at once fill the desktop's 26 GB at
+    ~22M steps"""
 
     # to be filled in runtime
     batch_size: int = 0
